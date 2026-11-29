@@ -78,3 +78,21 @@ jobs:
         run: pnpm check-harness
         env:
           HARNESS_MAIN_READER: .harness-main/packages/core/src/plugin/index-document.ts
+
+  server:
+    name: Test Go blob server
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Vet and test Go server
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race ./...
