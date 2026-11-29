@@ -48,9 +48,14 @@ func NewUpstreamClient(cfg Config) *UpstreamClient {
 	return &UpstreamClient{
 		http: &http.Client{
 			Transport: &http.Transport{
-				Proxy:                 nil, // never honor ambient HTTP_PROXY/HTTPS_PROXY
-				DialContext:           safeDialContext(dialer, dialSem, 8*time.Second, cfg.AllowLoopbackUpstream),
-				ForceAttemptHTTP2:     true,
+				Proxy:             nil, // never honor ambient HTTP_PROXY/HTTPS_PROXY
+				DialContext:       safeDialContext(dialer, dialSem, 8*time.Second, cfg.AllowLoopbackUpstream),
+				ForceAttemptHTTP2: true,
+				HTTP2: &http.HTTP2Config{
+					SendPingTimeout:  15 * time.Second,
+					PingTimeout:      15 * time.Second,
+					WriteByteTimeout: 15 * time.Second,
+				},
 				MaxIdleConns:          32,
 				MaxIdleConnsPerHost:   16,
 				MaxConnsPerHost:       max(cfg.MaxColdConcurrency+4, 16),
@@ -443,7 +448,7 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 		"status":         "ok",
 		"indexLoaded":    snap != nil,
 		"indexFresh":     fresh,
-		"landingEnabled": s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "",
+		"landingEnabled": s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "" && s.cfg.LandingSyncInterval.Std() > 0,
 		"landingReady":   s.isLandingReady(),
 		"coldActive":     activeCold,
 		"hotActive":      activeHot,
