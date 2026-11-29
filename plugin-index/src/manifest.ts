@@ -35,8 +35,7 @@ import {
   MAX_DESCRIPTION_LENGTH,
   MAX_KEYWORDS,
   MAX_KEYWORD_LENGTH,
-  MAX_TAGS,
-  isValidMarketTag,
+  isValidNamespacedKeyword,
 } from "./vocabulary.js";
 
 /** The directory of the index repository that holds the entries. */
@@ -63,8 +62,6 @@ export interface Manifest {
   /** The card description in Chinese, beside `description`. */
   description_zh?: string;
   keywords?: string[];
-  /** Flat atomic discovery tags (e.g. "internal", "target:x86_64-unknown-linux-gnu"). Never FeatureExpr. */
-  tags?: string[];
   categories: string[];
   /** GitHub handles allowed to change this entry and to add entries under its name. */
   owners: string[];
@@ -105,7 +102,6 @@ const KNOWN_KEYS = new Set([
   "title_zh",
   "description_zh",
   "keywords",
-  "tags",
   "categories",
   "owners",
   "yanked",
@@ -267,35 +263,23 @@ export function parseManifest(source: string, file: string): Manifest {
       problems.push(`"keywords" must be an array of strings`);
     } else {
       if (list.length > MAX_KEYWORDS) problems.push(`at most ${MAX_KEYWORDS} keywords`);
+      if (new Set(list).size !== list.length) {
+        problems.push(`"keywords" must not repeat a keyword`);
+      }
       for (const keyword of list) {
-        if (!KEYWORD.test(keyword) || keyword.length > MAX_KEYWORD_LENGTH) {
+        if (keyword.includes(":")) {
+          if (!isValidNamespacedKeyword(keyword)) {
+            problems.push(
+              `keyword "${keyword}" must be a flat atomic namespace:value label, never a boolean expression`,
+            );
+          }
+        } else if (!KEYWORD.test(keyword) || keyword.length > MAX_KEYWORD_LENGTH) {
           problems.push(
             `keyword "${keyword}" must be lowercase alphanumeric with hyphens, at most ${MAX_KEYWORD_LENGTH} characters`,
           );
         }
       }
       keywords = list;
-    }
-  }
-
-  let tags: string[] | undefined;
-  if (raw.tags !== undefined) {
-    const list = asStringArray(raw.tags);
-    if (list === null) {
-      problems.push(`"tags" must be an array of strings`);
-    } else {
-      if (list.length > MAX_TAGS) problems.push(`at most ${MAX_TAGS} tags`);
-      if (new Set(list).size !== list.length) {
-        problems.push(`"tags" must not repeat a tag`);
-      }
-      for (const tag of list) {
-        if (!isValidMarketTag(tag)) {
-          problems.push(
-            `tag "${tag}" must be a flat atomic tag ("internal" or namespace:value), never a boolean expression`,
-          );
-        }
-      }
-      tags = list;
     }
   }
 
@@ -461,7 +445,6 @@ export function parseManifest(source: string, file: string): Manifest {
     ...(typeof raw.title_zh === "string" ? { title_zh: raw.title_zh } : {}),
     ...(typeof raw.description_zh === "string" ? { description_zh: raw.description_zh } : {}),
     ...(keywords !== undefined ? { keywords } : {}),
-    ...(tags !== undefined ? { tags } : {}),
     categories: categories as string[],
     owners: owners as string[],
     ...(yanked !== undefined ? { yanked } : {}),

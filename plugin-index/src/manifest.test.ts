@@ -282,25 +282,29 @@ describe("the reviewed Transport Ship release", () => {
   });
 });
 
-describe("parseManifest tags and github channel host", () => {
-  it("accepts flat atomic tags including standard target triples", () => {
+describe("parseManifest keywords and github channel host", () => {
+  it("accepts flat atomic keywords including internal and standard target triples", () => {
     const manifest = parseManifest(
       `${VALID.replace(
-        "[[channels]]",
-        'tags = ["internal", "target:x86_64-unknown-linux-gnu"]\n\n[[channels]]',
+        'keywords = ["widgets", "linux"]',
+        'keywords = ["internal", "target:x86_64-unknown-linux-gnu"]',
       )}`,
       FILE,
     );
-    expect(manifest.tags).toEqual(["internal", "target:x86_64-unknown-linux-gnu"]);
+    expect(manifest.keywords).toEqual(["internal", "target:x86_64-unknown-linux-gnu"]);
   });
 
-  it("rejects boolean expressions and duplicates in tags", () => {
+  it("rejects boolean expressions and duplicates in keywords", () => {
     expect(
-      problemsOf(VALID.replace("[[channels]]", 'tags = ["os:linux && arch:x64"]\n\n[[channels]]')),
-    ).toContainEqual(expect.stringContaining("flat atomic tag"));
+      problemsOf(
+        VALID.replace('keywords = ["widgets", "linux"]', 'keywords = ["os:linux && arch:x64"]'),
+      ),
+    ).toContainEqual(expect.stringContaining("flat atomic namespace:value"));
     expect(
-      problemsOf(VALID.replace("[[channels]]", 'tags = ["internal", "internal"]\n\n[[channels]]')),
-    ).toContainEqual(expect.stringContaining("must not repeat a tag"));
+      problemsOf(
+        VALID.replace('keywords = ["widgets", "linux"]', 'keywords = ["internal", "internal"]'),
+      ),
+    ).toContainEqual(expect.stringContaining("must not repeat a keyword"));
   });
 
   it("requires github channel URLs to be hosted on github.com or raw.githubusercontent.com", () => {

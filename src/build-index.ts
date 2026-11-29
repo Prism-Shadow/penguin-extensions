@@ -46,7 +46,6 @@ interface IndexEntry {
   ifaces?: string;
   ifacesIntegrity?: string;
   keywords?: string[];
-  tags?: string[];
   categories?: string[];
   integrity: string;
   /**
@@ -114,7 +113,6 @@ for (const file of listManifestFiles(root)) {
     ...(manifest.description_zh !== undefined ? { descriptionZh: manifest.description_zh } : {}),
     ...assets,
     ...(manifest.keywords !== undefined ? { keywords: manifest.keywords } : {}),
-    ...(manifest.tags !== undefined ? { tags: manifest.tags } : {}),
     categories: manifest.categories,
     integrity: manifest.integrity,
     channels: publishedChannels(manifest),

@@ -29,9 +29,10 @@ export const CATEGORIES = [
 /** A plugin declares at least one and at most this many categories. */
 export const MAX_CATEGORIES = 3;
 
-/** Keywords are free-form, but bounded so the chip row in the Web App stays readable. */
-export const MAX_KEYWORDS = 5;
+/** Keywords are free-form or flat atomic `ns:value` labels (PRFC-0027), never boolean expressions. */
+export const MAX_KEYWORDS = 10;
 export const MAX_KEYWORD_LENGTH = 20;
+export const MAX_NAMESPACED_KEYWORD_LENGTH = 64;
 
 /** Matches crates.io's cap; a description is a one-liner, not a README. */
 export const MAX_DESCRIPTION_LENGTH = 1000;
@@ -70,20 +71,16 @@ export const LICENSES = [
   "CC0-1.0",
 ] as const;
 
-/** Discovery tags are flat atomic labels ("internal" or `ns:value`), never boolean expressions (PRFC-0027). */
-export const MAX_TAGS = 16;
-export const MAX_TAG_LENGTH = 64;
-export const MARKET_SYSTEM_TAGS: ReadonlySet<string> = new Set(["internal"]);
-const TAG_NS = /^[a-z][a-z0-9-]{0,31}$/;
-const TAG_VALUE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const TAG_RESERVED = new Set(["and", "or", "not", "true", "false"]);
+const KEYWORD_NS = /^[a-z][a-z0-9-]{0,31}$/;
+const KEYWORD_VALUE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const KEYWORD_RESERVED_NS = new Set(["and", "or", "not", "true", "false"]);
 
-export function isValidMarketTag(tag: string): boolean {
-  if (tag.length > MAX_TAG_LENGTH) return false;
-  if (MARKET_SYSTEM_TAGS.has(tag)) return true;
-  const sep = tag.indexOf(":");
-  if (sep <= 0 || tag.indexOf(":", sep + 1) !== -1) return false;
-  const ns = tag.slice(0, sep);
-  const value = tag.slice(sep + 1);
-  return TAG_NS.test(ns) && !TAG_RESERVED.has(ns) && TAG_VALUE.test(value);
+/** Validates a flat atomic namespaced keyword (`ns:value`, e.g. `target:x86_64-unknown-linux-gnu`). */
+export function isValidNamespacedKeyword(keyword: string): boolean {
+  if (keyword.length > MAX_NAMESPACED_KEYWORD_LENGTH) return false;
+  const sep = keyword.indexOf(":");
+  if (sep <= 0 || keyword.indexOf(":", sep + 1) !== -1) return false;
+  const ns = keyword.slice(0, sep);
+  const value = keyword.slice(sep + 1);
+  return KEYWORD_NS.test(ns) && !KEYWORD_RESERVED_NS.has(ns) && KEYWORD_VALUE.test(value);
 }
