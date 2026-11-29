@@ -281,3 +281,37 @@ describe("the reviewed Transport Ship release", () => {
     ]);
   });
 });
+
+describe("parseManifest keywords and github channel host", () => {
+  it("accepts flat atomic keywords including internal and standard target triples", () => {
+    const manifest = parseManifest(
+      `${VALID.replace(
+        'keywords = ["widgets", "linux"]',
+        'keywords = ["internal", "target:x86_64-unknown-linux-gnu"]',
+      )}`,
+      FILE,
+    );
+    expect(manifest.keywords).toEqual(["internal", "target:x86_64-unknown-linux-gnu"]);
+  });
+
+  it("rejects boolean expressions and duplicates in keywords", () => {
+    expect(
+      problemsOf(
+        VALID.replace('keywords = ["widgets", "linux"]', 'keywords = ["os:linux && arch:x64"]'),
+      ),
+    ).toContainEqual(expect.stringContaining("flat atomic namespace:value"));
+    expect(
+      problemsOf(
+        VALID.replace('keywords = ["widgets", "linux"]', 'keywords = ["internal", "internal"]'),
+      ),
+    ).toContainEqual(expect.stringContaining("must not repeat a keyword"));
+  });
+
+  it("requires github channel URLs to be hosted on github.com or raw.githubusercontent.com", () => {
+    expect(
+      problemsOf(
+        `${VALID}\n[[channels]]\nkind = "github"\nurl = "https://example.com/fake-release.tgz"\n`,
+      ),
+    ).toContainEqual(expect.stringContaining("hosted on github.com"));
+  });
+});

@@ -35,6 +35,7 @@ import {
   MAX_DESCRIPTION_LENGTH,
   MAX_KEYWORDS,
   MAX_KEYWORD_LENGTH,
+  isValidNamespacedKeyword,
 } from "./vocabulary.js";
 
 /** The directory of the index repository that holds the entries. */
@@ -262,8 +263,17 @@ export function parseManifest(source: string, file: string): Manifest {
       problems.push(`"keywords" must be an array of strings`);
     } else {
       if (list.length > MAX_KEYWORDS) problems.push(`at most ${MAX_KEYWORDS} keywords`);
+      if (new Set(list).size !== list.length) {
+        problems.push(`"keywords" must not repeat a keyword`);
+      }
       for (const keyword of list) {
-        if (!KEYWORD.test(keyword) || keyword.length > MAX_KEYWORD_LENGTH) {
+        if (keyword.includes(":")) {
+          if (!isValidNamespacedKeyword(keyword)) {
+            problems.push(
+              `keyword "${keyword}" must be a flat atomic namespace:value label, never a boolean expression`,
+            );
+          }
+        } else if (!KEYWORD.test(keyword) || keyword.length > MAX_KEYWORD_LENGTH) {
           problems.push(
             `keyword "${keyword}" must be lowercase alphanumeric with hyphens, at most ${MAX_KEYWORD_LENGTH} characters`,
           );
@@ -360,11 +370,16 @@ export function parseManifest(source: string, file: string): Manifest {
           seenKinds.add(kind);
         }
         const isNpm = kind === "npm";
+        const isGithub = kind === "github";
         const url = table.url;
+        const isGithubHost = (u: string): boolean =>
+          u.startsWith("https://github.com/") || u.startsWith("https://raw.githubusercontent.com/");
         const urlOk =
           isNpm === true
             ? url === undefined
-            : typeof url === "string" && url.startsWith("https://");
+            : typeof url === "string" &&
+              url.startsWith("https://") &&
+              (!isGithub || isGithubHost(url));
         if (isNpm) {
           if (url !== undefined) {
             problems.push(
@@ -373,6 +388,10 @@ export function parseManifest(source: string, file: string): Manifest {
           }
         } else if (typeof url !== "string" || !url.startsWith("https://")) {
           problems.push(`channels[${i}].url must be an https URL`);
+        } else if (isGithub && !isGithubHost(url)) {
+          problems.push(
+            `channels[${i}].url for the "github" channel must be hosted on github.com or raw.githubusercontent.com`,
+          );
         } else if (seenUrls.has(url)) {
           problems.push(`channels[${i}].url repeats an earlier channel's URL`);
         } else {

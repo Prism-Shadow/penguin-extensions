@@ -39,6 +39,12 @@ interface IndexEntry {
   title?: string;
   titleZh?: string;
   descriptionZh?: string;
+  icon?: string;
+  iconIntegrity?: string;
+  readme?: string;
+  readmeIntegrity?: string;
+  ifaces?: string;
+  ifacesIntegrity?: string;
   keywords?: string[];
   categories?: string[];
   integrity: string;
