@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -23,12 +22,14 @@ import (
 type LandingSyncReport struct {
 	Changed   bool   `json:"changed"`
 	ReleaseID string `json:"releaseId,omitempty"`
-	Source    string `json:"source"`
 	Pruned    int    `json:"pruned"`
 }
 
-// LandingSyncer pulls pre-built static landing pages via CI tarball (ETag 304 + optional SHA-256 + os.OpenRoot)
-// or static git branch (git ls-remote SHA check), and atomically flips <landingRoot>/current.
+// LandingSyncer pulls one immutable CI .tar.gz verified against a .sha256 sidecar,
+// extracts into content-addressed releases/<sha256>/ via os.OpenRoot with strict decompressed,
+// logical-file-size (anti-sparse-bomb), and entry-count bounds, fsyncs and marks `.complete`,
+// updates `previous` -> old `current` (so Caddy `try_files` serves in-flight hashed assets
+// across swaps without transitive hardlinks), and atomically flips `current`.
 type LandingSyncer struct {
 	cfg      Config
 	upstream *UpstreamClient
@@ -50,177 +51,210 @@ func NewLandingSyncer(cfg Config, logger *slog.Logger) *LandingSyncer {
 }
 
 func (s *LandingSyncer) Enabled() bool {
-	return s.cfg.LandingTarballURL != "" || s.cfg.LandingGitRepo != ""
+	return s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != ""
+}
+
+// IsReady returns true when landing is disabled, or when `current` resolves to a complete release.
+func (s *LandingSyncer) IsReady() bool {
+	if !s.Enabled() {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(s.cfg.LandingRoot, "current"))
+	return err == nil && isCompleteRelease(resolved)
 }
 
 func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 	if !s.Enabled() {
-		return LandingSyncReport{}, errors.New("no landing sync source configured")
+		return LandingSyncReport{}, errors.New("landing sync not configured")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	releasesDir := filepath.Join(s.cfg.LandingRoot, "releases")
-	stateDir := filepath.Join(s.cfg.LandingRoot, "state")
-	for _, d := range []string{releasesDir, stateDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return LandingSyncReport{}, err
+	if err := os.MkdirAll(releasesDir, 0o755); err != nil {
+		return LandingSyncReport{}, err
+	}
+
+	if des, err := os.ReadDir(releasesDir); err == nil {
+		for _, de := range des {
+			if strings.HasPrefix(de.Name(), ".staging-") {
+				_ = os.RemoveAll(filepath.Join(releasesDir, de.Name()))
+			}
 		}
 	}
-	staging, err := os.MkdirTemp(releasesDir, ".staging-*")
+
+	wantSHA, err := s.fetchSHA256(ctx, s.cfg.LandingSHA256URL)
 	if err != nil {
-		return LandingSyncReport{}, err
-	}
-	defer os.RemoveAll(staging)
-
-	siteDir := filepath.Join(staging, "site")
-	if err := os.MkdirAll(siteDir, 0o755); err != nil {
-		return LandingSyncReport{}, err
+		return LandingSyncReport{}, fmt.Errorf("fetch landing sha256: %w", err)
 	}
 
-	var releaseID, source, newETag, newSHA string
-	var changed bool
-	if s.cfg.LandingTarballURL != "" {
-		source = "tarball"
-		changed, releaseID, newETag, err = s.pullTarball(ctx, staging, siteDir, stateDir)
-	} else {
-		source = "git"
-		changed, releaseID, newSHA, err = s.pullGit(ctx, staging, siteDir, stateDir)
-	}
-	if err != nil || !changed {
-		return LandingSyncReport{Changed: changed, Source: source}, err
-	}
-
-	if info, err := os.Stat(filepath.Join(siteDir, "index.html")); err != nil || info.IsDir() || info.Size() == 0 {
-		return LandingSyncReport{Source: source}, errors.New("refusing landing release: index.html missing or empty")
-	}
-
-	target := filepath.Join(releasesDir, releaseID)
-	if _, err := os.Stat(target); err == nil {
-		target = fmt.Sprintf("%s-%d", target, s.now().UnixNano()%100000)
-		releaseID = filepath.Base(target)
-	}
-	_ = os.Chmod(siteDir, 0o755)
-	if err := os.Rename(siteDir, target); err != nil {
-		return LandingSyncReport{Source: source}, err
-	}
-
+	target := filepath.Join(releasesDir, wantSHA)
 	currentLink := filepath.Join(s.cfg.LandingRoot, "current")
-	tmpLink := filepath.Join(s.cfg.LandingRoot, fmt.Sprintf(".current.tmp.%d", s.now().UnixNano()))
-	if err := os.Symlink(target, tmpLink); err != nil {
-		return LandingSyncReport{Source: source}, err
-	}
-	if err := os.Rename(tmpLink, currentLink); err != nil {
-		_ = os.Remove(tmpLink)
-		return LandingSyncReport{Source: source}, err
+	previousLink := filepath.Join(s.cfg.LandingRoot, "previous")
+
+	if resolved, err := filepath.EvalSymlinks(currentLink); err == nil {
+		if wantReal, err := filepath.EvalSymlinks(target); err == nil && resolved == wantReal && isCompleteRelease(target) {
+			return LandingSyncReport{Changed: false, ReleaseID: wantSHA[:12]}, nil
+		}
 	}
 
-	if newETag != "" {
-		_ = atomicWriteFile(filepath.Join(stateDir, "tarball.etag"), []byte(newETag+"\n"), 0o644)
-	}
-	if newSHA != "" {
-		_ = atomicWriteFile(filepath.Join(stateDir, "branch.sha"), []byte(newSHA+"\n"), 0o644)
+	if !isCompleteRelease(target) {
+		_ = os.RemoveAll(target)
+
+		needBytes := s.cfg.MinFreeDiskBytes + s.cfg.LandingMaxTarballBytes + s.cfg.LandingMaxExpandedBytes
+		if !hasFreeDiskSpace(releasesDir, needBytes) {
+			return LandingSyncReport{}, errors.New("insufficient free disk space for landing staging")
+		}
+
+		staging, err := os.MkdirTemp(releasesDir, ".staging-*")
+		if err != nil {
+			return LandingSyncReport{}, err
+		}
+		defer os.RemoveAll(staging)
+
+		tmpTgz := filepath.Join(staging, "site.tar.gz")
+		gotSHA, err := s.downloadTarball(ctx, tmpTgz)
+		if err != nil {
+			return LandingSyncReport{}, err
+		}
+		if !strings.EqualFold(gotSHA, wantSHA) {
+			return LandingSyncReport{}, fmt.Errorf("landing tarball sha256 mismatch: got=%s want=%s", gotSHA, wantSHA)
+		}
+
+		siteDir := filepath.Join(staging, "site")
+		if err := os.MkdirAll(siteDir, 0o755); err != nil {
+			return LandingSyncReport{}, err
+		}
+		if err := s.extractTarGz(ctx, tmpTgz, siteDir); err != nil {
+			return LandingSyncReport{}, err
+		}
+		if err := unwrapSingleTopDir(siteDir); err != nil {
+			return LandingSyncReport{}, err
+		}
+		if info, err := os.Stat(filepath.Join(siteDir, "index.html")); err != nil || info.IsDir() || info.Size() == 0 {
+			return LandingSyncReport{}, errors.New("refusing landing release: index.html missing or empty")
+		}
+		syncTreeDirs(siteDir)
+		if err := atomicPublishFile(filepath.Join(siteDir, ".complete"), []byte(wantSHA+"\n"), 0o644); err != nil {
+			return LandingSyncReport{}, err
+		}
+		if err := os.Chmod(siteDir, 0o755); err != nil {
+			return LandingSyncReport{}, err
+		}
+		if err := os.Rename(siteDir, target); err != nil {
+			return LandingSyncReport{}, err
+		}
+		syncDir(releasesDir)
 	}
 
-	pruned := s.prune(releasesDir, currentLink)
-	s.logger.Info("published landing release", "source", source, "release", releaseID, "pruned", pruned)
-	return LandingSyncReport{Changed: true, ReleaseID: releaseID, Source: source, Pruned: pruned}, nil
+	// Preserve the immediately preceding release via `previous` symlink (when LandingKeepReleases >= 2)
+	// so Caddy can serve in-flight hashed assets across atomic swaps with bounded disk retention.
+	if s.cfg.LandingKeepReleases >= 2 {
+		if oldCurrent, err := filepath.EvalSymlinks(currentLink); err == nil && isCompleteRelease(oldCurrent) {
+			if newReal, rerr := filepath.EvalSymlinks(target); rerr == nil && oldCurrent != newReal {
+				_ = atomicSwapSymlink(s.cfg.LandingRoot, previousLink, oldCurrent, s.now().UnixNano())
+			}
+		}
+	} else {
+		_ = os.Remove(previousLink)
+	}
+
+	if err := atomicSwapSymlink(s.cfg.LandingRoot, currentLink, target, s.now().UnixNano()); err != nil {
+		return LandingSyncReport{}, err
+	}
+
+	pruned := s.prune(releasesDir, currentLink, previousLink)
+	releaseID := wantSHA[:12]
+	s.logger.Info("published landing release", "release", releaseID, "pruned", pruned)
+	return LandingSyncReport{Changed: true, ReleaseID: releaseID, Pruned: pruned}, nil
 }
 
-func (s *LandingSyncer) pullTarball(ctx context.Context, staging, siteDir, stateDir string) (bool, string, string, error) {
-	tmpTgz := filepath.Join(staging, "site.tar.gz")
-	var gotSHA, newETag string
+func atomicSwapSymlink(parentDir, linkPath, target string, nonce int64) error {
+	tmpLink := filepath.Join(parentDir, fmt.Sprintf(".%s.tmp.%d", filepath.Base(linkPath), nonce))
+	if err := os.Symlink(target, tmpLink); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		_ = os.Remove(tmpLink)
+		return err
+	}
+	syncDir(parentDir)
+	return nil
+}
 
+func isCompleteRelease(dir string) bool {
+	if info, err := os.Stat(filepath.Join(dir, ".complete")); err != nil || info.IsDir() {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(dir, "index.html")); err != nil || info.IsDir() || info.Size() == 0 {
+		return false
+	}
+	return true
+}
+
+func syncTreeDirs(root string) {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			syncDir(p)
+		}
+		return nil
+	})
+}
+
+func (s *LandingSyncer) downloadTarball(ctx context.Context, dst string) (string, error) {
+	var (
+		body   io.ReadCloser
+		cancel context.CancelFunc
+	)
 	if strings.HasPrefix(s.cfg.LandingTarballURL, "file://") {
 		f, err := os.Open(strings.TrimPrefix(s.cfg.LandingTarballURL, "file://"))
 		if err != nil {
-			return false, "", "", err
+			return "", err
 		}
-		gotSHA, err = copyToFileSHA256(f, tmpTgz, s.cfg.LandingMaxTarballBytes)
-		_ = f.Close()
-		if err != nil {
-			return false, "", "", err
-		}
+		body = f
 	} else {
-		hdrs := map[string]string{}
-		if _, err := os.Lstat(filepath.Join(s.cfg.LandingRoot, "current")); err == nil {
-			if raw, err := os.ReadFile(filepath.Join(stateDir, "tarball.etag")); err == nil {
-				if etag := strings.TrimSpace(string(raw)); etag != "" {
-					hdrs["If-None-Match"] = etag
-				}
-			}
-		}
-		resp, err := s.upstream.Do(ctx, http.MethodGet, s.cfg.LandingTarballURL, hdrs)
+		resp, c, err := s.upstream.Do(ctx, http.MethodGet, s.cfg.LandingTarballURL, time.Time{})
 		if err != nil {
-			return false, "", "", err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotModified {
-			return false, "", "", nil
+			return "", err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return false, "", "", fmt.Errorf("landing tarball HTTP %d", resp.StatusCode)
+			c()
+			_ = resp.Body.Close()
+			return "", fmt.Errorf("landing tarball HTTP %d", resp.StatusCode)
 		}
-		gotSHA, err = copyToFileSHA256(resp.Body, tmpTgz, s.cfg.LandingMaxTarballBytes)
-		if err != nil {
-			return false, "", "", err
+		if s.cfg.LandingMaxTarballBytes > 0 && resp.ContentLength > s.cfg.LandingMaxTarballBytes {
+			c()
+			_ = resp.Body.Close()
+			return "", fmt.Errorf("landing tarball %d exceeds max %d", resp.ContentLength, s.cfg.LandingMaxTarballBytes)
 		}
-		newETag = strings.TrimSpace(resp.Header.Get("ETag"))
+		body, cancel = resp.Body, c
 	}
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+		_ = body.Close()
+	}()
 
-	if s.cfg.LandingSHA256URL != "" {
-		want, err := s.fetchSHA256(ctx, s.cfg.LandingSHA256URL)
-		if err != nil {
-			return false, "", "", err
-		}
-		if !strings.EqualFold(gotSHA, want) {
-			return false, "", "", fmt.Errorf("landing sha256 mismatch: got=%s want=%s", gotSHA, want)
-		}
-	}
-
-	if err := extractTarGzSafe(tmpTgz, siteDir, s.cfg.LandingMaxTarballBytes*4); err != nil {
-		return false, "", "", err
-	}
-	if err := unwrapSingleTopDir(siteDir); err != nil {
-		return false, "", "", err
-	}
-	return true, s.now().Format("20060102T150405Z") + "-" + gotSHA[:min(12, len(gotSHA))], newETag, nil
-}
-
-func (s *LandingSyncer) pullGit(ctx context.Context, staging, siteDir, stateDir string) (bool, string, string, error) {
-	branch := s.cfg.LandingGitBranch
-	if branch == "" {
-		branch = "gh-pages"
-	}
-	out, err := exec.CommandContext(ctx, "git", "ls-remote", "--heads", s.cfg.LandingGitRepo, "refs/heads/"+branch).Output()
+	out, err := os.Create(dst)
 	if err != nil {
-		return false, "", "", err
+		return "", err
 	}
-	fields := strings.Fields(string(out))
-	if len(fields) == 0 {
-		return false, "", "", fmt.Errorf("branch %q not found", branch)
+	defer out.Close()
+
+	h := sha256.New()
+	src := io.Reader(body)
+	if s.cfg.LandingMaxTarballBytes > 0 {
+		src = io.LimitReader(body, s.cfg.LandingMaxTarballBytes+1)
 	}
-	sha := fields[0]
-	if _, err := os.Lstat(filepath.Join(s.cfg.LandingRoot, "current")); err == nil {
-		if raw, err := os.ReadFile(filepath.Join(stateDir, "branch.sha")); err == nil && strings.TrimSpace(string(raw)) == sha {
-			return false, "", "", nil
-		}
-	}
-	cloneDir := filepath.Join(staging, "repo")
-	if out, err := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--single-branch", "--branch", branch, s.cfg.LandingGitRepo, cloneDir).CombinedOutput(); err != nil {
-		return false, "", "", fmt.Errorf("git clone: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	_ = os.RemoveAll(filepath.Join(cloneDir, ".git"))
-	des, err := os.ReadDir(cloneDir)
+	n, err := io.Copy(io.MultiWriter(out, h), src)
 	if err != nil {
-		return false, "", "", err
+		return "", err
 	}
-	for _, de := range des {
-		if err := os.Rename(filepath.Join(cloneDir, de.Name()), filepath.Join(siteDir, de.Name())); err != nil {
-			return false, "", "", err
-		}
+	if s.cfg.LandingMaxTarballBytes > 0 && n > s.cfg.LandingMaxTarballBytes {
+		return "", fmt.Errorf("landing tarball exceeded %d bytes", s.cfg.LandingMaxTarballBytes)
 	}
-	return true, s.now().Format("20060102T150405Z") + "-" + sha[:min(12, len(sha))], sha, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *LandingSyncer) fetchSHA256(ctx context.Context, rawURL string) (string, error) {
@@ -229,11 +263,14 @@ func (s *LandingSyncer) fetchSHA256(ctx context.Context, rawURL string) (string,
 	if strings.HasPrefix(rawURL, "file://") {
 		raw, err = os.ReadFile(strings.TrimPrefix(rawURL, "file://"))
 	} else {
-		resp, doErr := s.upstream.Do(ctx, http.MethodGet, rawURL, nil)
+		resp, cancel, doErr := s.upstream.Do(ctx, http.MethodGet, rawURL, time.Time{})
 		if doErr != nil {
 			return "", doErr
 		}
-		defer resp.Body.Close()
+		defer func() {
+			cancel()
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusOK {
 			return "", fmt.Errorf("sha256 HTTP %d", resp.StatusCode)
 		}
@@ -244,34 +281,31 @@ func (s *LandingSyncer) fetchSHA256(ctx context.Context, rawURL string) (string,
 	}
 	fields := strings.Fields(string(raw))
 	if len(fields) == 0 || len(fields[0]) != 64 {
-		return "", fmt.Errorf("invalid sha256 sidecar")
+		return "", errors.New("invalid sha256 sidecar")
 	}
-	return fields[0], nil
+	if _, err := hex.DecodeString(fields[0]); err != nil {
+		return "", errors.New("invalid hex in sha256 sidecar")
+	}
+	return strings.ToLower(fields[0]), nil
 }
 
-func copyToFileSHA256(r io.Reader, dst string, maxBytes int64) (string, error) {
-	f, err := os.Create(dst)
-	if err != nil {
-		return "", err
+func isSparseTarHeader(hdr *tar.Header) bool {
+	if hdr.Typeflag == tar.TypeGNUSparse {
+		return true
 	}
-	defer f.Close()
-	h := sha256.New()
-	src := r
-	if maxBytes > 0 {
-		src = io.LimitReader(r, maxBytes+1)
+	for k := range hdr.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return true
+		}
 	}
-	n, err := io.Copy(io.MultiWriter(f, h), src)
-	if err != nil {
-		return "", err
-	}
-	if maxBytes > 0 && n > maxBytes {
-		return "", fmt.Errorf("landing tarball exceeded %d bytes", maxBytes)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return false
 }
 
-// extractTarGzSafe uses Go stdlib os.OpenRoot for kernel-enforced directory containment.
-func extractTarGzSafe(tgzPath, dstDir string, maxUncompressed int64) error {
+// extractTarGz enforces BOTH:
+//  1. Decompressed gzip stream limit (covering tar headers/padding + payloads)
+//  2. Cumulative logical file-size budget + sparse-entry rejection (prevents PAX/GNU sparse bombs)
+//  3. Entry-count budget (including implicit directories) + os.OpenRoot containment + fsync per file.
+func (s *LandingSyncer) extractTarGz(ctx context.Context, tgzPath, dstDir string) error {
 	root, err := os.OpenRoot(dstDir)
 	if err != nil {
 		return err
@@ -289,16 +323,67 @@ func extractTarGzSafe(tgzPath, dstDir string, maxUncompressed int64) error {
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
-	var written int64
+	maxBytes := s.cfg.LandingMaxExpandedBytes
+	maxFiles := s.cfg.LandingMaxFiles
+	decompressed := io.Reader(gz)
+	var limited *io.LimitedReader
+	if maxBytes > 0 {
+		limited = &io.LimitedReader{R: gz, N: maxBytes + 1}
+		decompressed = limited
+	}
+
+	tr := tar.NewReader(decompressed)
+	seenDirs := map[string]struct{}{".": {}}
+	entries := 0
+	var logicalWritten int64
+
+	ensureDir := func(dir string) error {
+		if dir == "." || dir == "" {
+			return nil
+		}
+		parts := strings.Split(filepath.ToSlash(dir), "/")
+		cur := ""
+		for _, part := range parts {
+			if cur == "" {
+				cur = part
+			} else {
+				cur += "/" + part
+			}
+			if _, ok := seenDirs[cur]; ok {
+				continue
+			}
+			entries++
+			if maxFiles > 0 && entries > maxFiles {
+				return fmt.Errorf("landing archive exceeded max entries (%d)", maxFiles)
+			}
+			if err := root.MkdirAll(cur, 0o755); err != nil {
+				return err
+			}
+			seenDirs[cur] = struct{}{}
+		}
+		return nil
+	}
+
 	buf := make([]byte, copyBufSize)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			if limited != nil && limited.N == 0 {
+				return errors.New("landing archive exceeds decompressed size limit")
+			}
 			return nil
 		}
 		if err != nil {
+			if limited != nil && limited.N == 0 {
+				return errors.New("landing archive exceeds decompressed size limit")
+			}
 			return err
+		}
+		if isSparseTarHeader(hdr) {
+			return fmt.Errorf("refusing sparse tar entry %q", hdr.Name)
 		}
 		name := filepath.Clean(strings.TrimPrefix(hdr.Name, "./"))
 		if name == "." || name == "" {
@@ -306,32 +391,51 @@ func extractTarGzSafe(tgzPath, dstDir string, maxUncompressed int64) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := root.MkdirAll(name, 0o755); err != nil {
+			if err := ensureDir(name); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			if dir := filepath.Dir(name); dir != "." {
-				if err := root.MkdirAll(dir, 0o755); err != nil {
-					return err
-				}
+			if hdr.Size < 0 {
+				return fmt.Errorf("invalid negative tar entry size for %q", hdr.Name)
+			}
+			if maxBytes > 0 && (hdr.Size > maxBytes || logicalWritten+hdr.Size > maxBytes) {
+				return fmt.Errorf("landing archive exceeds logical expanded size limit (%d bytes)", maxBytes)
+			}
+			if err := ensureDir(filepath.Dir(name)); err != nil {
+				return err
+			}
+			entries++
+			if maxFiles > 0 && entries > maxFiles {
+				return fmt.Errorf("landing archive exceeded max entries (%d)", maxFiles)
 			}
 			out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 			if err != nil {
 				return err
 			}
-			src := io.Reader(tr)
-			if maxUncompressed > 0 {
-				src = io.LimitReader(tr, max(maxUncompressed-written, 0)+1)
-			}
-			n, cerr := io.CopyBuffer(out, src, buf)
-			_ = out.Close()
+			copied, cerr := io.CopyBuffer(out, io.LimitReader(tr, hdr.Size+1), buf)
+			syncErr := out.Sync()
+			closeErr := out.Close()
 			if cerr != nil {
 				return cerr
 			}
-			written += n
-			if maxUncompressed > 0 && written > maxUncompressed {
-				return errors.New("landing archive exceeds uncompressed size limit")
+			if copied != hdr.Size {
+				return fmt.Errorf("tar entry %q size mismatch (%d != %d)", hdr.Name, copied, hdr.Size)
 			}
+			if syncErr != nil {
+				return syncErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			logicalWritten += copied
+			if maxBytes > 0 && logicalWritten > maxBytes {
+				return fmt.Errorf("landing archive exceeds logical expanded size limit (%d bytes)", maxBytes)
+			}
+			if limited != nil && limited.N == 0 {
+				return errors.New("landing archive exceeds decompressed size limit")
+			}
+		default:
+			return fmt.Errorf("refusing unsupported tar entry type %q for %q", hdr.Typeflag, hdr.Name)
 		}
 	}
 }
@@ -360,27 +464,47 @@ func unwrapSingleTopDir(siteDir string) error {
 	return os.Remove(sub)
 }
 
-func (s *LandingSyncer) prune(releasesDir, currentLink string) int {
-	keep := max(s.cfg.LandingKeepReleases, 1)
-	active, _ := filepath.EvalSymlinks(currentLink)
+func (s *LandingSyncer) prune(releasesDir, currentLink, previousLink string) int {
+	pinned := map[string]struct{}{}
+	if active, err := filepath.EvalSymlinks(currentLink); err == nil && active != "" {
+		pinned[active] = struct{}{}
+	}
+	if s.cfg.LandingKeepReleases >= 2 {
+		if prev, err := filepath.EvalSymlinks(previousLink); err == nil && prev != "" {
+			pinned[prev] = struct{}{}
+		}
+	}
+	keepOthers := max(s.cfg.LandingKeepReleases-len(pinned), 0)
+
 	des, err := os.ReadDir(releasesDir)
 	if err != nil {
 		return 0
 	}
-	var names []string
-	for _, de := range des {
-		if de.IsDir() && !strings.HasPrefix(de.Name(), ".staging-") {
-			names = append(names, de.Name())
-		}
+	type relDir struct {
+		name  string
+		mtime time.Time
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	pruned := 0
-	for _, name := range names[min(keep, len(names)):] {
-		full := filepath.Join(releasesDir, name)
-		if real, _ := filepath.EvalSymlinks(full); active != "" && real == active {
+	var others []relDir
+	for _, de := range des {
+		if !de.IsDir() || strings.HasPrefix(de.Name(), ".staging-") {
 			continue
 		}
-		if os.RemoveAll(full) == nil {
+		full := filepath.Join(releasesDir, de.Name())
+		if real, _ := filepath.EvalSymlinks(full); real != "" {
+			if _, ok := pinned[real]; ok {
+				continue
+			}
+		}
+		var mt time.Time
+		if info, err := de.Info(); err == nil {
+			mt = info.ModTime()
+		}
+		others = append(others, relDir{de.Name(), mt})
+	}
+	sort.Slice(others, func(i, j int) bool { return others[i].mtime.After(others[j].mtime) })
+	pruned := 0
+	for _, o := range others[min(keepOthers, len(others)):] {
+		if os.RemoveAll(filepath.Join(releasesDir, o.name)) == nil {
 			pruned++
 		}
 	}

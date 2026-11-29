@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,9 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,10 +24,14 @@ import (
 
 const copyBufSize = 64 * 1024
 
-// UpstreamClient follows redirects manually with strict HTTPS enforcement and zero automatic decompression.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// UpstreamClient enforces HTTPS-only public-IP outbound fetches with bounded concurrent dials,
+// one hard deadline across DNS+connect attempts, manual redirects, and no auto-decompression.
 type UpstreamClient struct {
 	http          *http.Client
 	maxRedirects  int
+	headerTimeout time.Duration
 	allowLoopback bool
 	userAgent     string
 }
@@ -34,27 +39,92 @@ type UpstreamClient struct {
 func NewUpstreamClient(cfg Config) *UpstreamClient {
 	wait := cfg.UpstreamHeaderTimeout.Std()
 	if wait <= 0 {
-		wait = 30 * time.Second
+		wait = 15 * time.Second
 	}
+	maxDials := max(cfg.MaxColdConcurrency*2, 16)
+	dialSem := make(chan struct{}, maxDials)
+	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
 	return &UpstreamClient{
 		http: &http.Client{
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				Proxy:                 nil, // never honor ambient HTTP_PROXY/HTTPS_PROXY
+				DialContext:           safeDialContext(dialer, dialSem, 8*time.Second, cfg.AllowLoopbackUpstream),
 				ForceAttemptHTTP2:     true,
 				MaxIdleConns:          32,
 				MaxIdleConnsPerHost:   16,
+				MaxConnsPerHost:       max(cfg.MaxColdConcurrency+4, 16),
 				IdleConnTimeout:       60 * time.Second,
-				TLSHandshakeTimeout:   15 * time.Second,
+				TLSHandshakeTimeout:   8 * time.Second,
 				ResponseHeaderTimeout: wait,
-				DisableCompression:    true, // preserve raw bytes & exact Content-Length
+				DisableCompression:    true,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		maxRedirects:  cfg.MaxRedirects,
+		headerTimeout: wait,
 		allowLoopback: cfg.AllowLoopbackUpstream,
 		userAgent:     cfg.UserAgent,
 	}
+}
+
+func safeDialContext(dialer *net.Dialer, dialSem chan struct{}, totalBudget time.Duration, allowLoopback bool) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, totalBudget)
+		defer cancel()
+
+		select {
+		case dialSem <- struct{}{}:
+			defer func() { <-dialSem }()
+		case <-dialCtx.Done():
+			return nil, dialCtx.Err()
+		}
+
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if !allowLoopback && port != "443" {
+			return nil, fmt.Errorf("refusing non-443 outbound port %q", port)
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
+		var valid []netip.Addr
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if isAllowedRemoteIP(ip, allowLoopback) {
+				valid = append(valid, ip)
+			}
+		}
+		if len(valid) == 0 {
+			return nil, fmt.Errorf("refusing non-public destination for %q", host)
+		}
+		var lastErr error
+		for _, ip := range valid {
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			conn, derr := dialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
+func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
+	if allowLoopback && ip.IsLoopback() {
+		return true
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
+		ip.IsUnspecified() || cgnatPrefix.Contains(ip) {
+		return false
+	}
+	return true
 }
 
 func FetchableURL(raw string, allowLoopback bool) (*url.URL, error) {
@@ -63,88 +133,106 @@ func FetchableURL(raw string, allowLoopback bool) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid upstream url %q", raw)
 	}
 	if u.Scheme == "https" {
+		if p := u.Port(); !allowLoopback && p != "" && p != "443" {
+			return nil, fmt.Errorf("refusing non-443 https port %q", p)
+		}
 		return u, nil
 	}
 	if u.Scheme == "http" && allowLoopback {
 		h := u.Hostname()
-		if strings.EqualFold(h, "localhost") || (net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback()) {
+		if strings.EqualFold(h, "localhost") {
+			return u, nil
+		}
+		if ip, perr := netip.ParseAddr(h); perr == nil && ip.IsLoopback() {
 			return u, nil
 		}
 	}
 	return nil, fmt.Errorf("refusing non-https upstream url %q", raw)
 }
 
-func (c *UpstreamClient) Do(ctx context.Context, method, rawURL string, extraHeaders map[string]string) (*http.Response, error) {
+// Do resolves redirects manually before headerDeadline (defaults to now+headerTimeout when zero).
+// Returns (resp, cancelReq, err); canceling reqCtx aborts blocked HTTP/1.1 Reads directly.
+func (c *UpstreamClient) Do(ctx context.Context, method, rawURL string, headerDeadline time.Time) (*http.Response, context.CancelFunc, error) {
+	if headerDeadline.IsZero() {
+		headerDeadline = time.Now().Add(c.headerTimeout)
+	}
 	at := rawURL
 	for hop := 0; ; hop++ {
+		remaining := time.Until(headerDeadline)
+		if remaining <= 0 {
+			return nil, nil, context.DeadlineExceeded
+		}
 		cur, err := FetchableURL(at, c.allowLoopback)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, method, cur.String(), nil)
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		timer := time.AfterFunc(remaining, cancelReq)
+
+		req, err := http.NewRequestWithContext(reqCtx, method, cur.String(), nil)
 		if err != nil {
-			return nil, err
+			timer.Stop()
+			cancelReq()
+			return nil, nil, err
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		if c.userAgent != "" {
 			req.Header.Set("User-Agent", c.userAgent)
 		}
-		if hop == 0 {
-			for k, v := range extraHeaders {
-				req.Header.Set(k, v)
-			}
-		}
+
 		resp, err := c.http.Do(req)
+		timer.Stop()
 		if err != nil {
-			return nil, err
+			cancelReq()
+			return nil, nil, err
 		}
+
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			loc := resp.Header.Get("Location")
 			if loc == "" {
-				return resp, nil
+				return resp, cancelReq, nil
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024))
+			cancelReq()
 			_ = resp.Body.Close()
 			if hop >= c.maxRedirects {
-				return nil, fmt.Errorf("exceeded max redirects (%d)", c.maxRedirects)
+				return nil, nil, fmt.Errorf("exceeded max redirects (%d)", c.maxRedirects)
 			}
 			ref, err := url.Parse(loc)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			next := cur.ResolveReference(ref)
 			if cur.Scheme == "https" && next.Scheme != "https" {
-				return nil, errors.New("refusing https to non-https redirect downgrade")
+				return nil, nil, errors.New("refusing https to non-https redirect downgrade")
 			}
 			at = next.String()
 			continue
 		}
-		return resp, nil
+		return resp, cancelReq, nil
 	}
 }
 
-// AdaptiveLimiter wraps golang.org/x/time/rate with hot-package priority:
-//   - Idle / solo cold stream (e.g. 30 GB binary): rate.Inf (full line speed).
-//   - Hot small-package traffic active within HotPriorityWindow: throttles shared cold pool
-//     to ContendedColdBytesPerSec, then automatically ramps back to rate.Inf once idle.
+// AdaptiveLimiter bounds hot/cold concurrency (globally + per-IP) and wraps golang.org/x/time/rate:
+//   - Idle / solo cold stream (e.g. 30 GB binary): rate.Inf (unlimited line speed).
+//   - Active hot GET progress: ONLY when a 200/206 hot write actually succeeds with n > 0 bytes,
+//     lastHotProgress advances; within HotHysteresis of that timestamp the shared cold limiter
+//     yields to ContendedColdBytesPerSec, then automatically restores rate.Inf.
+//     Blocked or failed hot writes never throttle cold downloads.
 type AdaptiveLimiter struct {
-	mu            sync.Mutex
-	maxGlobal     int
-	maxPerIP      int
-	hotWindow     time.Duration
-	contendedRate float64
-	multiRate     float64
-	dailyLimit    int64
-	statePath     string
-	now           func() time.Time
-
-	activeGlobal int
-	activeByIP   map[string]int
-	day          string
-	dailyBytes   int64
-	lastHotNano  atomic.Int64
-	limiter      *rate.Limiter
-	currentLimit rate.Limit
+	mu              sync.Mutex
+	maxHotGlobal    int
+	maxHotPerIP     int
+	activeHot       int
+	activeHotByIP   map[string]int
+	maxColdGlobal   int
+	maxColdPerIP    int
+	activeCold      int
+	activeColdByIP  map[string]int
+	hysteresis      time.Duration
+	contendedRate   rate.Limit
+	lastHotProgress time.Time
+	limiter         *rate.Limiter
+	currentLimit    rate.Limit
 }
 
 func NewAdaptiveLimiter(cfg Config) *AdaptiveLimiter {
@@ -152,49 +240,35 @@ func NewAdaptiveLimiter(cfg Config) *AdaptiveLimiter {
 	if b := int(cfg.ContendedColdBytesPerSec / 4); b > burst {
 		burst = min(b, 1024*1024)
 	}
-	l := &AdaptiveLimiter{
-		maxGlobal:     max(cfg.MaxColdConcurrency, 1),
-		maxPerIP:      max(cfg.MaxColdPerIP, 1),
-		hotWindow:     cfg.HotPriorityWindow.Std(),
-		contendedRate: float64(cfg.ContendedColdBytesPerSec),
-		multiRate:     float64(cfg.MultiColdBytesPerSec),
-		dailyLimit:    cfg.DailyColdLimitBytes,
-		now:           func() time.Time { return time.Now().UTC() },
-		activeByIP:    make(map[string]int),
-		limiter:       rate.NewLimiter(rate.Inf, burst),
-		currentLimit:  rate.Inf,
+	return &AdaptiveLimiter{
+		maxHotGlobal:   max(cfg.MaxHotConcurrency, 1),
+		maxHotPerIP:    max(cfg.MaxHotPerIP, 1),
+		activeHotByIP:  make(map[string]int),
+		maxColdGlobal:  max(cfg.MaxColdConcurrency, 1),
+		maxColdPerIP:   max(cfg.MaxColdPerIP, 1),
+		activeColdByIP: make(map[string]int),
+		hysteresis:     cfg.HotHysteresis.Std(),
+		contendedRate:  rate.Limit(cfg.ContendedColdBytesPerSec),
+		limiter:        rate.NewLimiter(rate.Inf, burst),
+		currentLimit:   rate.Inf,
 	}
-	if cfg.StateDir != "" && cfg.DailyColdLimitBytes > 0 {
-		l.statePath = filepath.Join(cfg.StateDir, "cold-egress.json")
-	}
-	l.day = l.now().Format("2006-01-02")
-	l.loadDailyLocked()
-	return l
 }
 
-// NotifyHotActivity signals that a hot small package was just served, yielding cold-stream bandwidth.
-func (l *AdaptiveLimiter) NotifyHotActivity() {
-	l.lastHotNano.Store(l.now().UnixNano())
-	l.reconcile()
-}
-
-func (l *AdaptiveLimiter) reconcile() string {
-	now := l.now()
-	hotRecent := l.contendedRate > 0 && l.hotWindow > 0 &&
-		l.lastHotNano.Load() > 0 && now.UnixNano()-l.lastHotNano.Load() < l.hotWindow.Nanoseconds()
-
+// NoteHotProgress records successful delivery of n > 0 bytes on a hot 200/206 GET response.
+func (l *AdaptiveLimiter) NoteHotProgress() {
+	now := time.Now()
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.lastHotProgress = now
+	l.reconcileLocked(now)
+	l.mu.Unlock()
+}
 
+func (l *AdaptiveLimiter) reconcileLocked(now time.Time) string {
 	target := rate.Inf
 	mode := "unlimited"
-	switch {
-	case hotRecent:
-		target = rate.Limit(l.contendedRate)
+	if l.contendedRate > 0 && l.hysteresis > 0 && !l.lastHotProgress.IsZero() && now.Sub(l.lastHotProgress) < l.hysteresis {
+		target = l.contendedRate
 		mode = "contended-hot"
-	case l.multiRate > 0 && l.activeGlobal > 1:
-		target = rate.Limit(l.multiRate)
-		mode = "multi-cold"
 	}
 	if target != l.currentLimit {
 		l.limiter.SetLimit(target)
@@ -203,185 +277,177 @@ func (l *AdaptiveLimiter) reconcile() string {
 	return mode
 }
 
-func (l *AdaptiveLimiter) Acquire(ip string) (release func(), status, retryAfter int, reason string) {
+func (l *AdaptiveLimiter) AcquireHot(ip string) (release func(), status int, retryAfter int, reason string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rollDayLocked()
-	if l.dailyLimit > 0 && l.dailyBytes >= l.dailyLimit {
-		return nil, http.StatusServiceUnavailable, 3600, "daily cold egress budget exhausted"
+	if l.activeHot >= l.maxHotGlobal {
+		return nil, http.StatusServiceUnavailable, 2, "hot server capacity reached"
 	}
-	if l.activeGlobal >= l.maxGlobal {
-		return nil, http.StatusTooManyRequests, 5, "global cold stream concurrency limit reached"
+	if l.activeHotByIP[ip] >= l.maxHotPerIP {
+		return nil, http.StatusTooManyRequests, 2, "per-IP hot concurrency limit reached"
 	}
-	if l.activeByIP[ip] >= l.maxPerIP {
-		return nil, http.StatusTooManyRequests, 5, "per-IP cold stream concurrency limit reached"
-	}
-	l.activeGlobal++
-	l.activeByIP[ip]++
+	l.activeHot++
+	l.activeHotByIP[ip]++
+	var once sync.Once
 	return func() {
-		l.mu.Lock()
-		l.activeGlobal--
-		if l.activeByIP[ip] <= 1 {
-			delete(l.activeByIP, ip)
-		} else {
-			l.activeByIP[ip]--
-		}
-		l.saveDailyLocked()
-		l.mu.Unlock()
-		l.reconcile()
+		once.Do(func() {
+			l.mu.Lock()
+			l.activeHot--
+			if l.activeHotByIP[ip] <= 1 {
+				delete(l.activeHotByIP, ip)
+			} else {
+				l.activeHotByIP[ip]--
+			}
+			l.mu.Unlock()
+		})
 	}, 0, 0, ""
 }
 
-func (l *AdaptiveLimiter) CopyPaced(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
-	var total int64
-	for {
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			l.reconcile()
-			if err := l.limiter.WaitN(ctx, n); err != nil {
-				return total, err
-			}
-			nw, werr := dst.Write(buf[:n])
-			total += int64(nw)
-			l.addBytes(int64(nw))
-			if werr != nil {
-				return total, werr
-			}
-		}
-		if rerr == io.EOF {
-			return total, nil
-		}
-		if rerr != nil {
-			return total, rerr
-		}
-	}
-}
-
-func (l *AdaptiveLimiter) Stats() (active int, dailyBytes, dailyLimit int64, mode string) {
-	mode = l.reconcile()
+func (l *AdaptiveLimiter) AcquireCold(ip string) (release func(), retryAfter int, reason string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rollDayLocked()
-	return l.activeGlobal, l.dailyBytes, l.dailyLimit, mode
+	if l.activeCold >= l.maxColdGlobal {
+		return nil, 5, "global cold stream concurrency limit reached"
+	}
+	if l.activeColdByIP[ip] >= l.maxColdPerIP {
+		return nil, 5, "per-IP cold stream concurrency limit reached"
+	}
+	l.activeCold++
+	l.activeColdByIP[ip]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.activeCold--
+			if l.activeColdByIP[ip] <= 1 {
+				delete(l.activeColdByIP, ip)
+			} else {
+				l.activeColdByIP[ip]--
+			}
+			l.reconcileLocked(time.Now())
+			l.mu.Unlock()
+		})
+	}, 0, ""
 }
 
-func (l *AdaptiveLimiter) addBytes(n int64) {
-	if n <= 0 {
-		return
-	}
+func (l *AdaptiveLimiter) WaitCold(ctx context.Context, n int) error {
 	l.mu.Lock()
-	l.rollDayLocked()
-	l.dailyBytes += n
+	l.reconcileLocked(time.Now())
 	l.mu.Unlock()
+	return l.limiter.WaitN(ctx, n)
 }
 
-func (l *AdaptiveLimiter) rollDayLocked() {
-	if today := l.now().Format("2006-01-02"); today != l.day {
-		l.day = today
-		l.dailyBytes = 0
-	}
+func (l *AdaptiveLimiter) Stats() (activeCold, activeHot int, mode string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mode = l.reconcileLocked(time.Now())
+	return l.activeCold, l.activeHot, mode
 }
 
-func (l *AdaptiveLimiter) loadDailyLocked() {
-	if l.statePath == "" {
-		return
-	}
-	var st struct {
-		Date  string `json:"date"`
-		Bytes int64  `json:"bytes"`
-	}
-	if raw, err := os.ReadFile(l.statePath); err == nil && json.Unmarshal(raw, &st) == nil && st.Date == l.day {
-		l.dailyBytes = st.Bytes
-	}
-}
-
-func (l *AdaptiveLimiter) saveDailyLocked() {
-	if l.statePath == "" {
-		return
-	}
-	raw, _ := json.Marshal(map[string]any{"date": l.day, "bytes": l.dailyBytes})
-	_ = atomicWriteFile(l.statePath, raw, 0o644)
-}
-
-// Server serves /index/, /blob/, /healthz, and /readyz.
+// Server serves /index/, /blob/, /healthz, and /readyz from a single consistent Snapshot.
 type Server struct {
-	cfg         Config
-	store       *Store
-	upstream    *UpstreamClient
-	limiter     *AdaptiveLimiter
-	logger      *slog.Logger
-	bufPool     sync.Pool
-	mux         *http.ServeMux
-	statusExtra func() map[string]any
+	cfg          Config
+	store        *Store
+	upstream     *UpstreamClient
+	limiter      *AdaptiveLimiter
+	indexSem     chan struct{}
+	logger       *slog.Logger
+	bufPool      sync.Pool
+	hotBlobCount atomic.Int64
+	statusExtra  func() map[string]any
+	landingReady func() bool
 }
 
 func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{
+	return &Server{
 		cfg:      cfg,
 		store:    store,
 		upstream: NewUpstreamClient(cfg),
 		limiter:  NewAdaptiveLimiter(cfg),
+		indexSem: make(chan struct{}, max(cfg.MaxIndexConcurrency, 1)),
 		logger:   logger,
 		bufPool:  sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
-		mux:      http.NewServeMux(),
 	}
-	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { s.writeHealth(w, http.StatusOK) })
-	s.mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if s.store.Get() == nil {
+}
+
+func (s *Server) SetStatusProvider(fn func() map[string]any) { s.statusExtra = fn }
+func (s *Server) SetLandingReadiness(fn func() bool)         { s.landingReady = fn }
+func (s *Server) SetHotBlobCount(n int)                      { s.hotBlobCount.Store(int64(n)) }
+func (s *Server) Limiter() *AdaptiveLimiter                  { return s.limiter }
+
+// freshSnapshot fails closed when no snapshot is loaded or when it exceeds IndexMaxAge.
+func (s *Server) freshSnapshot() *Snapshot {
+	snap := s.store.Get()
+	if snap == nil {
+		return nil
+	}
+	if maxAge := s.cfg.IndexMaxAge.Std(); maxAge > 0 && time.Since(snap.UpdatedAt) > maxAge {
+		return nil
+	}
+	return snap
+}
+
+func (s *Server) isLandingReady() bool {
+	if s.landingReady == nil {
+		return true
+	}
+	return s.landingReady()
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Reject ANY non-zero or unknown-length (chunked / Transfer-Encoding) upload BEFORE slot admission,
+	// closing the HTTP/1.1 connection so Go does not hang trying to drain an unfinished request body.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		w.Header().Set("Connection", "close")
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Second))
+		http.Error(w, "request body not allowed", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	p := r.URL.Path
+	switch {
+	case p == "/healthz":
+		s.writeHealth(w, http.StatusOK)
+	case p == "/readyz":
+		if s.freshSnapshot() == nil || !s.isLandingReady() {
 			s.writeHealth(w, http.StatusServiceUnavailable)
 			return
 		}
 		s.writeHealth(w, http.StatusOK)
-	})
-	s.mux.HandleFunc("/blob/gh/", func(w http.ResponseWriter, r *http.Request) {
+	case p == "/index" || p == "/index/":
+		http.Redirect(w, r, "/index/index.json", http.StatusFound)
+	case p == "/index/index.json":
+		s.handleIndexJSON(w, r)
+	case p == "/blob/mirror":
+		s.handleMirrorQuery(w, r)
+	case strings.HasPrefix(p, "/blob/gh/"):
 		s.servePrefixMirror(w, r, "/blob/gh/", "https://github.com/")
-	})
-	s.mux.HandleFunc("/blob/npm/", func(w http.ResponseWriter, r *http.Request) {
+	case strings.HasPrefix(p, "/blob/npm/"):
 		s.servePrefixMirror(w, r, "/blob/npm/", "https://registry.npmjs.org/")
-	})
-	s.mux.HandleFunc("/blob/", s.handleBlobByKey)
-	if cfg.ServeStatic {
-		s.mux.HandleFunc("/index/index.json", s.handleStaticIndex)
-		s.mux.HandleFunc("/index/assets/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "public, max-age=3600")
-			http.StripPrefix("/index/assets/", http.FileServer(http.Dir(filepath.Join(cfg.IndexDir, "assets")))).ServeHTTP(w, r)
-		})
-		s.mux.HandleFunc("/index/", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/index/" {
-				s.handleStaticIndex(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		})
+	case strings.HasPrefix(p, "/blob/"):
+		s.handleBlobByKey(w, r)
+	default:
+		http.NotFound(w, r)
 	}
-	return s
-}
-
-func (s *Server) SetStatusProvider(fn func() map[string]any) { s.statusExtra = fn }
-func (s *Server) Limiter() *AdaptiveLimiter                  { return s.limiter }
-
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Dispatch /blob/mirror/* before ServeMux so "https://" is never 301-collapsed to "https:/".
-	if strings.HasPrefix(r.URL.Path, "/blob/mirror/") || r.URL.Path == "/blob/mirror" {
-		s.handleGenericMirror(w, r)
-		return
-	}
-	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 	snap := s.store.Get()
-	active, dailyBytes, dailyLimit, mode := s.limiter.Stats()
+	fresh := s.freshSnapshot() != nil
+	activeCold, activeHot, mode := s.limiter.Stats()
 	out := map[string]any{
 		"status":         "ok",
 		"indexLoaded":    snap != nil,
-		"coldActive":     active,
+		"indexFresh":     fresh,
+		"landingEnabled": s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "",
+		"landingReady":   s.isLandingReady(),
+		"coldActive":     activeCold,
+		"hotActive":      activeHot,
 		"coldRateMode":   mode,
-		"coldDailyBytes": dailyBytes,
-		"coldDailyLimit": dailyLimit,
+		"hotBlobs":       s.hotBlobCount.Load(),
 	}
 	if status != http.StatusOK {
 		out["status"] = "not_ready"
@@ -390,16 +456,7 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 		out["entries"] = len(snap.Entries)
 		out["allowedUrls"] = len(snap.ByURL)
 		out["uniqueBlobs"] = len(snap.ByKey)
-		out["indexLoadedAt"] = snap.LoadedAt.Format(time.RFC3339)
-		if entries, err := os.ReadDir(s.cfg.BlobsDir); err == nil {
-			n := 0
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".tgz") {
-					n++
-				}
-			}
-			out["hotBlobs"] = n
-		}
+		out["indexAgeSec"] = int(time.Since(snap.UpdatedAt).Seconds())
 	}
 	if s.statusExtra != nil {
 		for k, v := range s.statusExtra() {
@@ -412,36 +469,54 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	// Separate index admission pool so saturating hot blob downloads never disables /index/index.json.
+	select {
+	case s.indexSem <- struct{}{}:
+		defer func() { <-s.indexSem }()
+	default:
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", snap.ETag)
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	dw := &deadlineBodyWriter{ResponseWriter: w, stall: s.stallDuration()}
+	defer dw.finish()
+	http.ServeContent(dw, r, "index.json", snap.UpdatedAt, bytes.NewReader(snap.RawJSON))
+}
+
 func (s *Server) servePrefixMirror(w http.ResponseWriter, r *http.Request, prefix, targetBase string) {
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), prefix)
 	if rest == "" {
-		http.Error(w, "forbidden: missing path", http.StatusForbidden)
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	canonical := targetBase + rest
-	if r.URL.RawQuery != "" {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		canonical += "?" + r.URL.RawQuery
 	}
 	s.serveCanonicalURL(w, r, canonical)
 }
 
-func (s *Server) handleGenericMirror(w http.ResponseWriter, r *http.Request) {
-	var raw string
-	if r.URL.Path == "/blob/mirror" || r.URL.Path == "/blob/mirror/" {
-		raw = strings.TrimSpace(r.URL.Query().Get("url"))
-	} else {
-		raw = strings.TrimPrefix(r.URL.EscapedPath(), "/blob/mirror/")
-		if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
-			raw = "https://" + strings.TrimPrefix(raw, "https:/")
-		} else if strings.HasPrefix(raw, "http:/") && !strings.HasPrefix(raw, "http://") {
-			raw = "http://" + strings.TrimPrefix(raw, "http:/")
-		}
-		if r.URL.RawQuery != "" {
-			raw += "?" + r.URL.RawQuery
-		}
-	}
+func (s *Server) handleMirrorQuery(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.URL.Query().Get("url"))
 	if raw == "" {
-		http.Error(w, "forbidden: missing target url", http.StatusForbidden)
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	s.serveCanonicalURL(w, r, raw)
@@ -453,18 +528,19 @@ func (s *Server) serveCanonicalURL(w http.ResponseWriter, r *http.Request, canon
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	snap := s.store.Get()
+	snap := s.freshSnapshot()
 	if snap == nil {
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "index not loaded", http.StatusServiceUnavailable)
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	blob, ok := snap.ByURL[canonical]
 	if !ok {
-		http.Error(w, "forbidden: url is not in plugin index allowlist", http.StatusForbidden)
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	s.serveAllowedBlob(w, r, blob, canonical, true)
+	// Mutable URL alias: disable mtime-only revalidation so a digest change can never return a false 304.
+	s.serveAuthorizedBlob(w, r, blob, []Channel{{Kind: blob.ChannelKind, URL: canonical}}, false)
 }
 
 func (s *Server) handleBlobByKey(w http.ResponseWriter, r *http.Request) {
@@ -483,133 +559,312 @@ func (s *Server) handleBlobByKey(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if p, err := HotBlobPath(s.cfg.BlobsDir, key); err == nil {
-		if info, statErr := os.Stat(p); statErr == nil && info.Mode().IsRegular() {
-			s.limiter.NotifyHotActivity()
-			s.serveHotFile(w, r, p, info)
-			return
-		}
-	}
-	snap := s.store.Get()
+	snap := s.freshSnapshot()
 	if snap == nil {
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "index not loaded", http.StatusServiceUnavailable)
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	blob, ok := snap.ByKey[key]
 	if !ok {
-		http.NotFound(w, r)
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	s.serveAllowedBlob(w, r, blob, blob.URL, false)
+	s.serveAuthorizedBlob(w, r, blob, blob.Channels, true)
 }
 
-func (s *Server) serveAllowedBlob(w http.ResponseWriter, r *http.Request, blob AllowedBlob, upstreamURL string, allowRedirect bool) {
+func (s *Server) serveAuthorizedBlob(w http.ResponseWriter, r *http.Request, blob AllowedBlob, channels []Channel, immutableByDigest bool) {
 	if p, err := HotBlobPath(s.cfg.BlobsDir, blob.Key); err == nil {
-		if info, statErr := os.Stat(p); statErr == nil && info.Mode().IsRegular() {
-			s.limiter.NotifyHotActivity()
-			if allowRedirect && s.cfg.HotRedirectBase != "" && !s.cfg.ServeStatic {
-				w.Header().Set("X-Penguin-Cache", "HIT")
-				w.Header().Set("Cache-Control", "public, max-age=300")
-				http.Redirect(w, r, s.cfg.HotRedirectBase+"/"+blob.Key+".tgz", http.StatusFound)
+		// Detect cache miss BEFORE taking a hot FD slot so saturated hot pools never block cold misses.
+		if st, serr := os.Stat(p); serr == nil && st.Mode().IsRegular() {
+			ip := s.clientIP(r)
+			releaseHot, status, retryAfter, reason := s.limiter.AcquireHot(ip)
+			if releaseHot == nil {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				http.Error(w, reason, status)
 				return
 			}
-			s.serveHotFile(w, r, p, info)
-			return
+			f, oerr := os.Open(p)
+			if oerr == nil {
+				info, ierr := f.Stat()
+				if ierr == nil && info.Mode().IsRegular() {
+					defer releaseHot()
+					defer f.Close()
+					s.serveHotFile(w, r, blob.Key, f, info, immutableByDigest)
+					return
+				}
+				_ = f.Close()
+			}
+			releaseHot()
 		}
 	}
-	s.coldStream(w, r, blob, upstreamURL)
+	s.coldStream(w, r, blob, channels)
 }
 
-func (s *Server) serveHotFile(w http.ResponseWriter, r *http.Request, p string, info os.FileInfo) {
-	f, err := os.Open(p)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
+func (s *Server) serveHotFile(w http.ResponseWriter, r *http.Request, key string, f *os.File, info os.FileInfo, immutableByDigest bool) {
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tgz"`, key))
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", fmt.Sprintf("%q", key))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Penguin-Cache", "HIT")
 	w.Header().Del("Content-Encoding")
-	http.ServeContent(w, r, filepath.Base(p), info.ModTime(), f)
+
+	hw := &deadlineBodyWriter{
+		ResponseWriter: w,
+		stall:          s.stallDuration(),
+		trackHot:       r.Method == http.MethodGet,
+		limiter:        s.limiter,
+	}
+	defer hw.finish()
+	// For mutable URL aliases, omit ModTime so http.ServeContent revalidates strictly by strong digest ETag.
+	var modTime time.Time
+	if immutableByDigest {
+		modTime = info.ModTime()
+	}
+	http.ServeContent(hw, r, key+".tgz", modTime, f)
 }
 
-func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob AllowedBlob, upstreamURL string) {
+// deadlineBodyWriter enforces rolling write deadlines on hot/index responses and advances
+// AdaptiveLimiter.NoteHotProgress() ONLY AFTER a 200/206 GET Write succeeds with n > 0 bytes.
+type deadlineBodyWriter struct {
+	http.ResponseWriter
+	stall    time.Duration
+	trackHot bool
+	limiter  *AdaptiveLimiter
+	status   int
+}
+
+func (d *deadlineBodyWriter) Unwrap() http.ResponseWriter { return d.ResponseWriter }
+
+func (d *deadlineBodyWriter) WriteHeader(code int) {
+	d.status = code
+	d.ResponseWriter.WriteHeader(code)
+}
+
+func (d *deadlineBodyWriter) Write(p []byte) (int, error) {
+	if d.status == 0 {
+		d.status = http.StatusOK
+	}
+	rc := http.NewResponseController(d.ResponseWriter)
+	_ = rc.SetWriteDeadline(time.Now().Add(d.stall))
+	n, err := d.ResponseWriter.Write(p)
+	if n > 0 && d.trackHot && d.limiter != nil && (d.status == http.StatusOK || d.status == http.StatusPartialContent) {
+		d.limiter.NoteHotProgress()
+	}
+	return n, err
+}
+
+func (d *deadlineBodyWriter) finish() {
+	_ = http.NewResponseController(d.ResponseWriter).SetWriteDeadline(time.Time{})
+}
+
+func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob AllowedBlob, channels []Channel) {
 	ip := s.clientIP(r)
-	release, rejStatus, retryAfter, reason := s.limiter.Acquire(ip)
+	release, retryAfter, reason := s.limiter.AcquireCold(ip)
 	if release == nil {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		w.Header().Set("X-Penguin-Cache", "BYPASS")
-		http.Error(w, reason, rejStatus)
+		http.Error(w, reason, http.StatusTooManyRequests)
 		return
 	}
 	defer release()
 
-	resp, err := s.upstream.Do(r.Context(), r.Method, upstreamURL, nil)
-	if err != nil {
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, fmt.Sprintf("upstream fetch failed: %v", err), http.StatusBadGateway)
-		return
+	// ONE absolute startup budget covering headers AND initial body progress across all fallback
+	// candidates & redirects, safely below Caddy's 25s response_header_timeout and client's 30s stall window.
+	startupBudget := s.cfg.UpstreamHeaderTimeout.Std()
+	if startupBudget <= 0 {
+		startupBudget = 15 * time.Second
 	}
-	defer resp.Body.Close()
+	startupDeadline := time.Now().Add(startupBudget)
 
-	if resp.StatusCode != http.StatusOK {
-		status := http.StatusBadGateway
-		if resp.StatusCode == http.StatusNotFound {
-			status = http.StatusNotFound
+	bufPtr := s.bufPool.Get().(*[]byte)
+	defer s.bufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	var (
+		resp      *http.Response
+		cancelReq context.CancelFunc
+		firstN    int
+		firstEOF  bool
+		lastCode  = http.StatusBadGateway
+	)
+	for i, ch := range channels {
+		remTotal := time.Until(startupDeadline)
+		if remTotal <= 0 {
+			break
 		}
-		http.Error(w, fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), status)
+		candDeadline := startupDeadline
+		if left := len(channels) - i; left > 1 {
+			candDeadline = time.Now().Add(remTotal / time.Duration(left))
+		}
+		cand, cancel, err := s.upstream.Do(r.Context(), r.Method, ch.URL, candDeadline)
+		if err != nil {
+			s.logger.Warn("cold upstream fetch error", "pkg", blob.Name, "version", blob.Version, "channel", ch.Kind, "err", err)
+			continue
+		}
+		if cand.StatusCode != http.StatusOK {
+			if cand.StatusCode == http.StatusNotFound {
+				lastCode = http.StatusNotFound
+			}
+			cancel()
+			_ = cand.Body.Close()
+			continue
+		}
+		if !hasNoTransferCompression(cand.Header) || cand.ContentLength < 0 {
+			cancel()
+			_ = cand.Body.Close()
+			continue
+		}
+		// For GET with ContentLength > 0, require the first body chunk BEFORE startupDeadline and
+		// BEFORE committing 200 OK so stalled byte-0 origins can still fail over cleanly.
+		var n int
+		var gotEOF bool
+		if r.Method == http.MethodGet && cand.ContentLength > 0 {
+			rem := time.Until(candDeadline)
+			if rem <= 0 {
+				cancel()
+				_ = cand.Body.Close()
+				continue
+			}
+			t := time.AfterFunc(rem, cancel)
+			var rerr error
+			for n == 0 && rerr == nil {
+				n, rerr = cand.Body.Read(buf)
+			}
+			t.Stop()
+			if n == 0 || (rerr != nil && rerr != io.EOF) {
+				s.logger.Warn("cold upstream first-byte stall/error", "pkg", blob.Name, "version", blob.Version, "channel", ch.Kind, "err", rerr)
+				cancel()
+				_ = cand.Body.Close()
+				continue
+			}
+			gotEOF = rerr == io.EOF
+		}
+		resp, cancelReq, firstN, firstEOF = cand, cancel, n, gotEOF
+		break
+	}
+	if resp == nil {
+		if lastCode == http.StatusBadGateway {
+			w.Header().Set("Retry-After", "5")
+		}
+		http.Error(w, "upstream unavailable", lastCode)
 		return
 	}
-	if enc := strings.TrimSpace(strings.ToLower(resp.Header.Get("Content-Encoding"))); enc != "" && enc != "identity" {
-		http.Error(w, "upstream sent compressed transfer encoding", http.StatusBadGateway)
-		return
-	}
+	defer func() {
+		cancelReq()
+		_ = resp.Body.Close()
+	}()
 
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tgz"`, blob.Key))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Penguin-Cache", "MISS")
-	w.Header().Set("Cache-Control", "no-transform")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	w.Header().Del("Content-Encoding")
-	if resp.ContentLength >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-	}
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		w.Header().Set("ETag", etag)
-	}
 	w.WriteHeader(http.StatusOK)
+
 	if r.Method == http.MethodHead {
 		return
 	}
 
-	bufPtr := s.bufPool.Get().(*[]byte)
-	defer s.bufPool.Put(bufPtr)
-	if _, err := s.limiter.CopyPaced(r.Context(), w, resp.Body, *bufPtr); err != nil && r.Context().Err() == nil {
-		s.logger.Warn("cold stream interrupted", "pkg", blob.Name, "version", blob.Version, "err", err)
+	written, copyErr := s.copyColdWithDeadlines(r.Context(), w, resp.Body, cancelReq, buf, firstN, firstEOF)
+	if copyErr != nil || written != resp.ContentLength {
+		if r.Context().Err() == nil {
+			s.logger.Warn("cold stream aborted mid-body", "pkg", blob.Name, "version", blob.Version, "written", written, "expected", resp.ContentLength, "err", copyErr)
+		}
+		panic(http.ErrAbortHandler)
 	}
 }
 
-func (s *Server) handleStaticIndex(w http.ResponseWriter, r *http.Request) {
-	f, err := os.Open(s.cfg.IndexFilePath())
-	if err != nil {
-		http.NotFound(w, r)
-		return
+// copyColdWithDeadlines flushes the initial prefetched chunk immediately, then streams the rest
+// with rolling read/write stall deadlines and periodic flushes so clients never stall inside buffers.
+func (s *Server) copyColdWithDeadlines(
+	ctx context.Context,
+	w http.ResponseWriter,
+	body io.Reader,
+	cancelUpstream context.CancelFunc,
+	buf []byte,
+	firstN int,
+	firstEOF bool,
+) (int64, error) {
+	stall := s.stallDuration()
+	rc := http.NewResponseController(w)
+
+	var total int64
+	var lastFlush time.Time
+
+	writeChunk := func(p []byte, forceFlush bool) error {
+		if err := s.limiter.WaitCold(ctx, len(p)); err != nil {
+			return err
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(stall))
+		nw, werr := w.Write(p)
+		total += int64(nw)
+		if werr != nil {
+			return werr
+		}
+		now := time.Now()
+		if forceFlush || lastFlush.IsZero() || now.Sub(lastFlush) >= time.Second {
+			_ = rc.Flush()
+			lastFlush = now
+		}
+		return nil
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		http.Error(w, "stat failed", http.StatusInternalServerError)
-		return
+
+	if firstN > 0 {
+		if err := writeChunk(buf[:firstN], true); err != nil {
+			return total, err
+		}
+		if firstEOF {
+			_ = rc.SetWriteDeadline(time.Time{})
+			return total, nil
+		}
+	} else {
+		_ = rc.Flush()
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	http.ServeContent(w, r, "index.json", info.ModTime(), f)
+
+	readTimer := time.AfterFunc(stall, cancelUpstream)
+	defer readTimer.Stop()
+
+	for {
+		readTimer.Reset(stall)
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			readTimer.Stop()
+			if err := writeChunk(buf[:n], false); err != nil {
+				return total, err
+			}
+		}
+		if rerr == io.EOF {
+			_ = rc.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+func (s *Server) stallDuration() time.Duration {
+	if d := s.cfg.StreamStallTimeout.Std(); d > 0 {
+		return d
+	}
+	return 25 * time.Second
+}
+
+func hasNoTransferCompression(h http.Header) bool {
+	for _, raw := range h.Values("Content-Encoding") {
+		for _, tok := range strings.Split(raw, ",") {
+			t := strings.TrimSpace(strings.ToLower(tok))
+			if t != "" && t != "identity" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Server) clientIP(r *http.Request) string {

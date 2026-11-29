@@ -9,14 +9,13 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,328 +23,594 @@ import (
 	"time"
 )
 
-func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
-
-func testCfg(t *testing.T) Config {
-	t.Helper()
-	cfg := DefaultConfig()
-	cfg.DataDir = t.TempDir()
-	cfg.IndexDir, cfg.BlobsDir, cfg.StateDir, cfg.LandingRoot = "", "", "", ""
-	cfg.AllowLoopbackUpstream = true
-	cfg.Normalize()
-	return cfg
+func makeBlobFixture(payload []byte) (integrity, key string) {
+	sum := sha512.Sum512(payload)
+	integrity = IntegrityFromDigest(sum)
+	k, err := BlobKeyFromIntegrity(integrity)
+	if err != nil {
+		panic(err)
+	}
+	return integrity, k
 }
 
-func makeStore(t *testing.T, entries []Entry) *Store {
-	t.Helper()
-	raw, _ := json.Marshal(entries)
-	snap, err := BuildSnapshot(raw)
+func makeIndexJSON(entries []Entry) []byte {
+	b, err := json.Marshal(entries)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func TestConfigJSON_ValidateAndRejectUnknown(t *testing.T) {
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(goodPath, []byte(`{
+		"listenAddr": "127.0.0.1:9999",
+		"dataDir": "/tmp/penguin-test",
+		"hotVersionsPerPkg": 3,
+		"maxIndexConcurrency": 12,
+		"maxHotConcurrency": 32,
+		"maxHotPerIP": 4,
+		"maxColdConcurrency": 8,
+		"maxColdPerIP": 2,
+		"contendedColdBytesPerSec": 1048576
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(goodPath)
+	if err != nil {
+		t.Fatalf("LoadConfig valid: %v", err)
+	}
+	if cfg.HotVersionsPerPkg != 3 || cfg.MaxHotPerIP != 4 || cfg.MaxIndexConcurrency != 12 {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	// Source-bound index path isolates distinct authorities.
+	cfg2 := cfg
+	cfg2.IndexSourceURL = "https://example.org/other/index.json"
+	if cfg.IndexFilePath() == cfg2.IndexFilePath() {
+		t.Fatalf("expected distinct source-scoped IndexFilePath, both=%s", cfg.IndexFilePath())
+	}
+
+	badPath := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badPath, []byte(`{"unknownOption": true}`), 0o644)
+	if _, err := LoadConfig(badPath); err == nil {
+		t.Fatal("expected error for unknown config.json field")
+	}
+}
+
+func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
+	// Explicit empty [] is valid deny-all generation.
+	snapEmpty, err := BuildSnapshot([]byte(`[]`), 100, false)
+	if err != nil || len(snapEmpty.Entries) != 0 || len(snapEmpty.ByKey) != 0 {
+		t.Fatalf("empty [] must build valid deny-all snapshot: err=%v", err)
+	}
+
+	integ, _ := makeBlobFixture([]byte("hello"))
+
+	// Reject duplicate or case-variant fields (prevents parser-vs-reader divergence).
+	dupCase := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}],"Channels":[{"kind":"github","url":"https://github.com/evil/repo/x.tgz"}]}]`, integ)
+	if _, err := BuildSnapshot([]byte(dupCase), 100, false); err == nil {
+		t.Fatal("expected duplicate/case-variant Channels field to be rejected")
+	}
+	dupChanField := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz","URL":"https://github.com/evil/x.tgz"}]}]`, integ)
+	if _, err := BuildSnapshot([]byte(dupChanField), 100, false); err == nil {
+		t.Fatal("expected duplicate/case-variant nested channel field to be rejected")
+	}
+
+	// Row-by-row maxEntries limit enforced while streaming.
+	row := fmt.Sprintf(`{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}`, integ)
+	threeRows := "[" + row + "," + row + "," + row + "]"
+	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 1024*1024, 2, false); err == nil {
+		t.Fatal("expected maxEntries=2 to reject 3 rows during streaming")
+	}
+	// Byte cap enforced on reader AND Store.LoadFile.
+	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 64, 100, false); err == nil {
+		t.Fatal("expected maxBytes=64 to reject oversized index")
+	}
+
+	// Conflicting digests for the same URL rejected.
+	integ2, _ := makeBlobFixture([]byte("world"))
+	conflict := makeIndexJSON([]Entry{
+		{Name: "a", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integ, Channels: []Channel{{Kind: "github", URL: "https://github.com/a/b/same.tgz"}}},
+		{Name: "b", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integ2, Channels: []Channel{{Kind: "github", URL: "https://github.com/a/b/same.tgz"}}},
+	})
+	if _, err := BuildSnapshot(conflict, 100, false); err == nil {
+		t.Fatal("expected conflicting digests for same URL to be rejected")
+	}
+
+	// SSRF IP filter blocks private/loopback/link-local/CGNAT.
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "fe80::1"} {
+		if isAllowedRemoteIP(netip.MustParseAddr(blocked), false) {
+			t.Fatalf("expected %s to be blocked", blocked)
+		}
+	}
+	if !isAllowedRemoteIP(netip.MustParseAddr("1.1.1.1"), false) {
+		t.Fatal("expected public IP 1.1.1.1 to be allowed")
+	}
+}
+
+func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *testing.T) {
+	payloadA := bytes.Repeat([]byte("A"), 32*1024)
+	payloadB := bytes.Repeat([]byte("B"), 32*1024)
+	integA, keyA := makeBlobFixture(payloadA)
+	integB, keyB := makeBlobFixture(payloadB)
+	coldPayload := bytes.Repeat([]byte("C"), 16*1024)
+	integCold, keyCold := makeBlobFixture(coldPayload)
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(coldPayload)))
+		_, _ = w.Write(coldPayload)
+	}))
+	defer up.Close()
+
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.AllowLoopbackUpstream = true
+	cfg.IndexMaxAge = Duration(10 * time.Minute)
+	cfg.MaxHotConcurrency = 1
+	cfg.MaxHotPerIP = 1
+	cfg.MaxIndexConcurrency = 2
+	cfg.HotHysteresis = Duration(250 * time.Millisecond)
+	cfg.ContendedColdBytesPerSec = 512 * 1024
+	cfg.Normalize()
+	_ = os.MkdirAll(cfg.BlobsDir, 0o755)
+
+	pA, _ := HotBlobPath(cfg.BlobsDir, keyA)
+	pB, _ := HotBlobPath(cfg.BlobsDir, keyB)
+	_ = os.WriteFile(pA, payloadA, 0o644)
+	_ = os.WriteFile(pB, payloadB, 0o644)
+	// Give B an OLDER mtime than A to test mutable URL alias If-Modified-Since revalidation!
+	oldT := time.Now().Add(-2 * time.Hour)
+	newT := time.Now().Add(-1 * time.Hour)
+	_ = os.Chtimes(pA, newT, newT)
+	_ = os.Chtimes(pB, oldT, oldT)
+
+	store := &Store{}
+	aliasURL := "https://github.com/Prism-Shadow/demo/releases/download/v1/pkg.tgz"
+	snap1, err := BuildSnapshot(makeIndexJSON([]Entry{
+		{Name: "pkg", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integA, Channels: []Channel{{Kind: "github", URL: aliasURL}}},
+		{Name: "cold", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integCold, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/cold.tgz"}}},
+	}), 100, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Store{}
-	s.Set(snap)
-	return s
-}
+	store.Set(snap1)
 
-func TestConfigJSON_LoadAndRejectUnknown(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.json")
-	_ = os.WriteFile(p, []byte(`{"listenAddr":"127.0.0.1:9999","indexSyncInterval":"5m","hotVersionsPerPkg":3,"dailyColdLimitBytes":0}`), 0o644)
-	cfg, err := LoadConfig(p)
+	srv := NewServer(cfg, store, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. Unknown-length chunked GET (ContentLength == -1) MUST be rejected with 413 BEFORE slot admission.
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("streaming-upload"))
+		_ = pw.Close()
+	}()
+	reqChunked, _ := http.NewRequest(http.MethodGet, ts.URL+"/index/index.json", pr)
+	reqChunked.ContentLength = -1
+	respChunked, err := http.DefaultClient.Do(reqChunked)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("chunked req: %v", err)
 	}
-	if cfg.ListenAddr != "127.0.0.1:9999" || cfg.IndexSyncInterval.Std() != 5*time.Minute || cfg.HotVersionsPerPkg != 3 {
-		t.Fatalf("unexpected cfg: %+v", cfg)
+	respChunked.Body.Close()
+	if respChunked.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked GET status=%d, want 413", respChunked.StatusCode)
 	}
 
-	bad := filepath.Join(t.TempDir(), "bad.json")
-	_ = os.WriteFile(bad, []byte(`{"unknownField":true}`), 0o644)
-	if _, err := LoadConfig(bad); err == nil {
-		t.Fatal("expected unknown field error")
+	// 2. Mutable URL alias moves from digest A -> digest B (with older mtime):
+	//    If-Modified-Since MUST NOT return 304; ETag of A MUST return 200 with B's bytes!
+	snap2, err := BuildSnapshot(makeIndexJSON([]Entry{
+		{Name: "pkg", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integB, Channels: []Channel{{Kind: "github", URL: aliasURL}}},
+		{Name: "cold", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integCold, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/cold.tgz"}}},
+	}), 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Set(snap2)
+
+	reqIMS, _ := http.NewRequest(http.MethodGet, ts.URL+"/blob/gh/Prism-Shadow/demo/releases/download/v1/pkg.tgz", nil)
+	reqIMS.Header.Set("If-Modified-Since", time.Now().UTC().Format(http.TimeFormat))
+	respIMS, err := http.DefaultClient.Do(reqIMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyIMS, _ := io.ReadAll(respIMS.Body)
+	respIMS.Body.Close()
+	if respIMS.StatusCode != http.StatusOK || !bytes.Equal(bodyIMS, payloadB) {
+		t.Fatalf("mutable alias If-Modified-Since got status=%d len=%d, want 200 payloadB", respIMS.StatusCode, len(bodyIMS))
+	}
+	if respIMS.Header.Get("ETag") != fmt.Sprintf("%q", keyB) {
+		t.Fatalf("unexpected ETag=%q want %q", respIMS.Header.Get("ETag"), fmt.Sprintf("%q", keyB))
+	}
+
+	// 3. Matching ETag returns 304 and does NOT throttle cold limiter.
+	time.Sleep(300 * time.Millisecond)
+	_, _, modeBefore := srv.Limiter().Stats()
+	if modeBefore != "unlimited" {
+		t.Fatalf("expected unlimited after hysteresis, got %s", modeBefore)
+	}
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/blob/gh/Prism-Shadow/demo/releases/download/v1/pkg.tgz", nil)
+	req304.Header.Set("If-None-Match", fmt.Sprintf("%q", keyB))
+	resp304, err := http.DefaultClient.Do(req304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("ETag match status=%d want 304", resp304.StatusCode)
+	}
+	_, _, modeAfter304 := srv.Limiter().Stats()
+	if modeAfter304 != "unlimited" {
+		t.Fatalf("304 must NOT throttle cold limiter, got %s", modeAfter304)
+	}
+
+	// 4. Failed hot write (n == 0, err != nil) MUST NOT trigger contended-hot!
+	failW := &failingResponseWriter{header: make(http.Header)}
+	dw := &deadlineBodyWriter{ResponseWriter: failW, stall: time.Second, trackHot: true, limiter: srv.Limiter()}
+	_, _ = dw.Write([]byte("chunk"))
+	_, _, modeAfterFail := srv.Limiter().Stats()
+	if modeAfterFail != "unlimited" {
+		t.Fatalf("failed hot write must NOT trigger contended-hot, got %s", modeAfterFail)
+	}
+
+	// 5. Saturating the hot pool (MaxHotConcurrency=1) MUST NOT block /index/index.json OR cold misses!
+	relHot, _, _, _ := srv.Limiter().AcquireHot("10.0.0.1")
+	if relHot == nil {
+		t.Fatal("failed to saturate hot slot")
+	}
+	defer relHot()
+
+	respIdx, err := http.Get(ts.URL + "/index/index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respIdx.Body.Close()
+	if respIdx.StatusCode != http.StatusOK {
+		t.Fatalf("index GET under saturated hot pool status=%d want 200", respIdx.StatusCode)
+	}
+
+	respCold, err := http.Get(ts.URL + "/blob/" + keyCold + ".tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCold, _ := io.ReadAll(respCold.Body)
+	respCold.Body.Close()
+	if respCold.StatusCode != http.StatusOK || !bytes.Equal(gotCold, coldPayload) {
+		t.Fatalf("cold miss under saturated hot pool status=%d len=%d want 200 %d", respCold.StatusCode, len(gotCold), len(coldPayload))
 	}
 }
 
-func TestIndex_IntegrityVectorAndSemver(t *testing.T) {
-	got, err := BlobKeyFromIntegrity("sha512-ebOnRwgf6QllvZzzerP5NmvyrqSWN9YUIlxzIGrF//ny2YR/KeliZ1Y0vKjyWBuUefxQVff/u+5wG8jzzfVDnA==")
-	want := "ebOnRwgf6QllvZzzerP5NmvyrqSWN9YUIlxzIGrF__ny2YR_KeliZ1Y0vKjyWBuUefxQVff_u-5wG8jzzfVDnA"
-	if err != nil || got != want {
-		t.Fatalf("key mismatch: got=%q want=%q err=%v", got, want, err)
-	}
-	if CompareSemver("0.2.19-rc.2", "0.2.19") >= 0 || CompareSemver("0.0.10", "0.0.2") <= 0 {
-		t.Fatal("semver ordering failed")
-	}
+type failingResponseWriter struct {
+	header http.Header
 }
 
-func TestServer_Allowlist_HotRedirect_ColdStream_AndAdaptiveRate(t *testing.T) {
-	hotBytes := []byte("verified-hot-blob")
-	hotSum := sha512.Sum512(hotBytes)
-	hotInteg := IntegrityFromDigest(hotSum)
-	hotKey, _ := BlobKeyFromIntegrity(hotInteg)
+func (f *failingResponseWriter) Header() http.Header       { return f.header }
+func (f *failingResponseWriter) WriteHeader(int)           {}
+func (f *failingResponseWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
-	coldBytes := bytes.Repeat([]byte("M"), 512*1024) // 512 KiB
-	coldSum := sha512.Sum512(coldBytes)
+func TestServer_ColdStartupCoversFirstByte_AndMidBodyStallCancels(t *testing.T) {
+	goodPayload := bytes.Repeat([]byte("G"), 128*1024)
+	integGood, keyGood := makeBlobFixture(goodPayload)
 
-	var up *httptest.Server
-	up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/cold-redirect.tgz":
-			http.Redirect(w, r, up.URL+"/cold-final.tgz", http.StatusFound)
-		case "/cold-final.tgz":
-			if r.Header.Get("Accept-Encoding") != "identity" {
-				t.Errorf("want Accept-Encoding: identity, got %q", r.Header.Get("Accept-Encoding"))
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(coldBytes)))
-			_, _ = w.Write(coldBytes)
-		case "/bad-gzip.tgz":
-			w.Header().Set("Content-Encoding", "gzip")
-			_, _ = w.Write([]byte("gz"))
-		default:
-			http.NotFound(w, r)
+	// Origin 1 returns 200 headers immediately but stalls before sending byte 0.
+	upByte0Stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(goodPayload)))
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
 		}
+		<-r.Context().Done()
 	}))
-	defer up.Close()
+	defer upByte0Stall.Close()
 
-	cfg := testCfg(t)
-	cfg.ContendedColdBytesPerSec = 512 * 1024 // 512 KiB/s when hot active
-	cfg.HotPriorityWindow = Duration(2 * time.Second)
-	_ = os.MkdirAll(cfg.BlobsDir, 0o755)
-	hp, _ := HotBlobPath(cfg.BlobsDir, hotKey)
-	_ = os.WriteFile(hp, hotBytes, 0o644)
+	// Origin 2 serves full payload promptly -> candidate failover MUST succeed before committing 200 OK!
+	upGood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(goodPayload)))
+		_, _ = w.Write(goodPayload)
+	}))
+	defer upGood.Close()
 
-	hotURL := "https://github.com/Prism-Shadow/a/releases/download/v2/a.tgz"
-	coldURL := up.URL + "/cold-redirect.tgz"
-	gzURL := up.URL + "/bad-gzip.tgz"
-	store := makeStore(t, []Entry{
-		{Name: "@p/a", Version: "2.0.0", Integrity: hotInteg, Channels: []Channel{{Kind: "github", URL: hotURL}}},
-		{Name: "@p/cold", Version: "1.0.0", Integrity: IntegrityFromDigest(coldSum), Channels: []Channel{{Kind: "github", URL: coldURL}}},
-		{Name: "@p/gz", Version: "1.0.0", Integrity: IntegrityFromDigest(sha512.Sum512([]byte("x"))), Channels: []Channel{{Kind: "github", URL: gzURL}}},
-	})
-	srv := NewServer(cfg, store, discardLogger())
+	// Origin 3 sends first chunk then stalls mid-body -> watchdog must cancel upstream directly & free slot.
+	var midStallCanceled atomic.Bool
+	midPayload := bytes.Repeat([]byte("M"), 256*1024)
+	integMid, keyMid := makeBlobFixture(midPayload)
+	upMidStall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(midPayload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(midPayload[:1024])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+		midStallCanceled.Store(true)
+	}))
+	defer upMidStall.Close()
 
-	// 1. Unlisted URL -> 403
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/blob/gh/evil/repo/x.tgz", nil))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("unlisted status = %d, want 403", rec.Code)
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.AllowLoopbackUpstream = true
+	cfg.UpstreamHeaderTimeout = Duration(400 * time.Millisecond)
+	cfg.StreamStallTimeout = Duration(250 * time.Millisecond)
+	cfg.Normalize()
+
+	store := &Store{}
+	snap, err := BuildSnapshot(makeIndexJSON([]Entry{
+		{
+			Name: "failover", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT",
+			Integrity: integGood,
+			Channels: []Channel{
+				{Kind: "github", URL: upByte0Stall.URL + "/stall0.tgz"},
+				{Kind: "npm", URL: upGood.URL + "/good.tgz"},
+			},
+		},
+		{
+			Name: "midstall", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT",
+			Integrity: integMid,
+			Channels:  []Channel{{Kind: "mirror", URL: upMidStall.URL + "/mid.tgz"}},
+		},
+	}), 100, true)
+	if err != nil {
+		t.Fatal(err)
 	}
+	store.Set(snap)
 
-	// 2. Idle cold stream -> mode is unlimited (full speed, follows 302 internally, exact Content-Length, no Content-Encoding)
+	srv := NewServer(cfg, store, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Candidate #1 stalls at byte 0 -> MUST fail over cleanly to candidate #2 within the shared startup budget!
 	t0 := time.Now()
-	recCold := httptest.NewRecorder()
-	srv.ServeHTTP(recCold, httptest.NewRequest(http.MethodGet, "/blob/mirror/"+coldURL, nil))
-	if recCold.Code != http.StatusOK || recCold.Header().Get("Content-Encoding") != "" || recCold.Header().Get("Content-Length") != strconv.Itoa(len(coldBytes)) {
-		t.Fatalf("cold stream headers wrong: code=%d ce=%q cl=%q", recCold.Code, recCold.Header().Get("Content-Encoding"), recCold.Header().Get("Content-Length"))
+	respFailover, err := http.Get(ts.URL + "/blob/" + keyGood + ".tgz")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
-		t.Fatalf("idle cold stream should be unlimited, took %v", elapsed)
+	gotFailover, _ := io.ReadAll(respFailover.Body)
+	respFailover.Body.Close()
+	if respFailover.StatusCode != http.StatusOK || !bytes.Equal(gotFailover, goodPayload) {
+		t.Fatalf("byte-0 stall failover got status=%d len=%d, want 200 %d", respFailover.StatusCode, len(gotFailover), len(goodPayload))
 	}
-
-	// 3. Hot hit returns same-origin 302 /blob/<key>.tgz AND switches cold limiter to contended-hot mode
-	recHot := httptest.NewRecorder()
-	srv.ServeHTTP(recHot, httptest.NewRequest(http.MethodGet, "/blob/gh/Prism-Shadow/a/releases/download/v2/a.tgz", nil))
-	if recHot.Code != http.StatusFound || recHot.Header().Get("Location") != "/blob/"+hotKey+".tgz" {
-		t.Fatalf("hot redirect wrong: code=%d loc=%q", recHot.Code, recHot.Header().Get("Location"))
-	}
-	if _, _, _, mode := srv.Limiter().Stats(); mode != "contended-hot" {
-		t.Fatalf("expected contended-hot mode after hot hit, got %q", mode)
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("byte-0 failover took too long (%v)", elapsed)
 	}
 
-	// 4. Cold stream during hot priority window is paced by x/time/rate (~512 KiB/s -> >300ms for 512 KiB over 256 KiB burst)
-	t1 := time.Now()
-	recPaced := httptest.NewRecorder()
-	srv.ServeHTTP(recPaced, httptest.NewRequest(http.MethodGet, "/blob/mirror/"+coldURL, nil))
-	if recPaced.Code != http.StatusOK || time.Since(t1) < 250*time.Millisecond {
-		t.Fatalf("expected contended pacing >= 250ms, code=%d took=%v", recPaced.Code, time.Since(t1))
+	// Mid-body stall cancels upstream directly & releases cold slot.
+	respMid, err := http.Get(ts.URL + "/blob/" + keyMid + ".tgz")
+	if err == nil {
+		_, _ = io.ReadAll(respMid.Body)
+		respMid.Body.Close()
 	}
-
-	// 5. Upstream compressed response rejected with 502
-	recGz := httptest.NewRecorder()
-	srv.ServeHTTP(recGz, httptest.NewRequest(http.MethodGet, "/blob/mirror/"+gzURL, nil))
-	if recGz.Code != http.StatusBadGateway {
-		t.Fatalf("compressed upstream status = %d, want 502", recGz.Code)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		activeCold, _, _ := srv.Limiter().Stats()
+		if activeCold == 0 && midStallCanceled.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	activeCold, _, _ := srv.Limiter().Stats()
+	if activeCold != 0 || !midStallCanceled.Load() {
+		t.Fatalf("mid-body stall did not cancel upstream or release slot: activeCold=%d canceled=%v", activeCold, midStallCanceled.Load())
 	}
 }
 
-func TestServer_Concurrency429(t *testing.T) {
-	unblock := make(chan struct{})
-	started := make(chan struct{}, 1)
-	payload := []byte("slow-bytes")
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started <- struct{}{}
-		<-unblock
+func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *testing.T) {
+	payload := bytes.Repeat([]byte("W"), 4096)
+	integ, key := makeBlobFixture(payload)
+
+	warmStarted := make(chan struct{})
+	releaseWarm := make(chan struct{})
+	var blobServer *httptest.Server
+	blobServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/index.json" {
+			idx := makeIndexJSON([]Entry{
+				{Name: "p", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integ, Channels: []Channel{{Kind: "mirror", URL: blobServer.URL + "/slow.tgz"}}},
+			})
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(idx)))
+			_, _ = w.Write(idx)
+			return
+		}
+		select {
+		case warmStarted <- struct{}{}:
+		default:
+		}
+		<-releaseWarm
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
 		_, _ = w.Write(payload)
 	}))
-	defer up.Close()
+	defer blobServer.Close()
 
-	cfg := testCfg(t)
-	cfg.MaxColdConcurrency, cfg.MaxColdPerIP = 1, 1
-	u := up.URL + "/slow.tgz"
-	store := makeStore(t, []Entry{{Name: "@p/s", Version: "1.0.0", Integrity: IntegrityFromDigest(sha512.Sum512(payload)), Channels: []Channel{{Kind: "github", URL: u}}}})
-	srv := NewServer(cfg, store, discardLogger())
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.AllowLoopbackUpstream = true
+	cfg.IndexSourceURL = blobServer.URL + "/index.json"
+	cfg.MinFreeDiskBytes = 1024
+	cfg.Normalize()
 
+	syncer := NewIndexSyncer(cfg, nil)
+	snap1, err := syncer.PublishIndex(context.Background())
+	if err != nil {
+		t.Fatalf("PublishIndex #1: %v", err)
+	}
+
+	// Start WarmAndGC in background and block it on slow blob download.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/blob/mirror/"+u, nil))
+		_, _ = syncer.WarmAndGC(context.Background(), snap1)
 	}()
-	<-started
-	rec2 := httptest.NewRecorder()
-	srv.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/blob/mirror/"+u, nil))
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429, got %d", rec2.Code)
-	}
-	close(unblock)
-	wg.Wait()
-}
+	<-warmStarted
 
-func TestIndexSyncer_HotN_SHA512_SizeSkip_GC(t *testing.T) {
-	v1, v2, big := []byte("v1"), []byte("v2-hot"), bytes.Repeat([]byte("B"), 4096)
-	var up *httptest.Server
-	up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/index.json":
-			_ = json.NewEncoder(w).Encode([]Entry{
-				{Name: "@p/a", Version: "1.0.0", Integrity: IntegrityFromDigest(sha512.Sum512(v1)), Channels: []Channel{{Kind: "github", URL: up.URL + "/v1.tgz"}}},
-				{Name: "@p/a", Version: "2.0.0", Icon: up.URL + "/icon.svg", Integrity: IntegrityFromDigest(sha512.Sum512(v2)), Channels: []Channel{{Kind: "github", URL: up.URL + "/v2.tgz"}}},
-				{Name: "@p/big", Version: "1.0.0", Integrity: IntegrityFromDigest(sha512.Sum512(big)), Channels: []Channel{{Kind: "github", URL: up.URL + "/big.tgz"}}},
-				{Name: "@p/bad", Version: "1.0.0", Integrity: IntegrityFromDigest(sha512.Sum512([]byte("want"))), Channels: []Channel{{Kind: "github", URL: up.URL + "/bad.tgz"}}},
-			})
-		case "/v1.tgz":
-			_, _ = w.Write(v1)
-		case "/v2.tgz":
-			_, _ = w.Write(v2)
-		case "/big.tgz":
-			_, _ = w.Write(big)
-		case "/bad.tgz":
-			_, _ = w.Write([]byte("corrupt"))
-		case "/icon.svg":
-			_, _ = w.Write([]byte("<svg/>"))
+	// While WarmAndGC is blocked, PublishIndex #2 MUST complete concurrently without waiting on WarmAndGC!
+	pubDone := make(chan error, 1)
+	go func() {
+		_, err := syncer.PublishIndex(context.Background())
+		pubDone <- err
+	}()
+	select {
+	case err := <-pubDone:
+		if err != nil {
+			t.Fatalf("concurrent PublishIndex failed: %v", err)
 		}
-	}))
-	defer up.Close()
-
-	cfg := testCfg(t)
-	cfg.IndexSourceURL = up.URL + "/index.json"
-	cfg.AssetsPublicBaseURL = "https://plugins.penguin.ooo/index"
-	cfg.HotVersionsPerPkg = 1
-	cfg.HotMaxFileBytes = 2048
-
-	_ = os.MkdirAll(cfg.BlobsDir, 0o755)
-	staleKey, _ := BlobKeyFromIntegrity(IntegrityFromDigest(sha512.Sum512([]byte("stale"))))
-	stalePath, _ := HotBlobPath(cfg.BlobsDir, staleKey)
-	_ = os.WriteFile(stalePath, []byte("old"), 0o644)
-
-	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	s := NewIndexSyncer(cfg, discardLogger())
-	s.now = func() time.Time { return now }
-
-	rep, err := s.Run(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	case <-time.After(2 * time.Second):
+		close(releaseWarm)
+		t.Fatal("PublishIndex blocked behind WarmAndGC!")
 	}
-	if rep.HotDownloaded != 1 || rep.HotSkippedSize != 1 || rep.HotFailed != 1 || rep.AssetsDownloaded != 1 || rep.GCDeleted != 0 {
-		t.Fatalf("unexpected sync report: %+v", rep)
-	}
-	rawIdx, _ := os.ReadFile(cfg.IndexFilePath())
-	if !strings.Contains(string(rawIdx), "https://plugins.penguin.ooo/index/assets/by-key/") {
-		t.Fatalf("expected rewritten asset URL in index.json: %s", string(rawIdx))
+	close(releaseWarm)
+	wg.Wait()
+
+	if _, err := os.Stat(filepath.Join(cfg.BlobsDir, key+".tgz")); err != nil {
+		t.Fatalf("expected warmed blob on disk: %v", err)
 	}
 
-	now = now.Add(25 * time.Hour)
-	rep2, err := s.Run(context.Background())
-	if err != nil || rep2.HotAlreadyCached != 1 || rep2.GCDeleted != 1 {
-		t.Fatalf("unexpected second sync report: %+v err=%v", rep2, err)
+	// Source-bound isolation: a config with a different IndexSourceURL MUST NOT load cfg's cached index.
+	otherCfg := cfg
+	otherCfg.IndexSourceURL = blobServer.URL + "/other-index.json"
+	store := &Store{}
+	if _, err := store.LoadFile(otherCfg.IndexFilePath(), otherCfg.MaxIndexBytes, otherCfg.MaxIndexEntries, true); err == nil {
+		t.Fatal("expected different IndexSourceURL to have isolated cache file")
 	}
 }
 
-func buildTarGz(t *testing.T, files map[string]string) []byte {
+func writeRawTarEntry(w io.Writer, name string, typeflag byte, payload []byte) {
+	var blk [512]byte
+	copy(blk[0:100], name)
+	copy(blk[100:108], "0000644\x00")
+	copy(blk[108:116], "0000000\x00")
+	copy(blk[116:124], "0000000\x00")
+	copy(blk[124:136], fmt.Sprintf("%011o\x00", len(payload)))
+	copy(blk[136:148], "00000000000\x00")
+	copy(blk[148:156], "        ")
+	blk[156] = typeflag
+	copy(blk[257:263], "ustar\x00")
+	copy(blk[263:265], "00")
+	var sum int
+	for _, b := range blk {
+		sum += int(b)
+	}
+	copy(blk[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	_, _ = w.Write(blk[:])
+	if len(payload) > 0 {
+		_, _ = w.Write(payload)
+		if rem := len(payload) % 512; rem != 0 {
+			var pad [512]byte
+			_, _ = w.Write(pad[:512-rem])
+		}
+	}
+}
+
+func paxRecord(k, v string) string {
+	body := " " + k + "=" + v + "\n"
+	n := len(body) + 1
+	for {
+		s := fmt.Sprintf("%d%s", n, body)
+		if len(s) == n {
+			return s
+		}
+		n = len(s)
+	}
+}
+
+func buildTarGz(t *testing.T, files map[string]string, paxSparse bool) ([]byte, string) {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	for name, content := range files {
-		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content)), Typeflag: tar.TypeReg})
-		_, _ = tw.Write([]byte(content))
+	if paxSparse {
+		// Real PAX 0.1 sparse entry claiming 1 MiB logical size with 0 stored bytes (sparse bomb).
+		paxPayload := paxRecord("GNU.sparse.name", "big.bin") +
+			paxRecord("GNU.sparse.size", "1048576") +
+			paxRecord("GNU.sparse.map", "0,0")
+		writeRawTarEntry(gz, "PaxHeaders/big.bin", tar.TypeXHeader, []byte(paxPayload))
+		writeRawTarEntry(gz, "big.bin", tar.TypeReg, nil)
+		for name, content := range files {
+			writeRawTarEntry(gz, name, tar.TypeReg, []byte(content))
+		}
+		var eof [1024]byte
+		_, _ = gz.Write(eof[:])
+	} else {
+		tw := tar.NewWriter(gz)
+		for name, content := range files {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     name,
+				Mode:     0o644,
+				Size:     int64(len(content)),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = tw.Close()
 	}
-	_ = tw.Close()
 	_ = gz.Close()
-	return buf.Bytes()
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:])
 }
 
-func TestLandingSyncer_Tarball_Traversal_AndGit(t *testing.T) {
-	v1 := buildTarGz(t, map[string]string{"dist/index.html": "<html>v1</html>"})
-	v2 := buildTarGz(t, map[string]string{"dist/index.html": "<html>v2</html>"})
-	var cur atomic.Value
-	cur.Store(v1)
+func TestLandingSyncer_PreviousSymlink_SparseRejection_AndReadyCheck(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.LandingKeepReleases = 2
+	cfg.LandingMaxExpandedBytes = 64 * 1024
+	cfg.MinFreeDiskBytes = 1024
+	cfg.Normalize()
 
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := cur.Load().([]byte)
-		sum := sha256.Sum256(body)
-		hexSum := hex.EncodeToString(sum[:])
-		etag := `"` + hexSum[:16] + `"`
-		if r.URL.Path == "/site.tgz" {
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", etag)
-			_, _ = w.Write(body)
-			return
-		}
-		_, _ = w.Write([]byte(hexSum + "  site.tgz\n"))
-	}))
-	defer up.Close()
+	// Release 1
+	tgz1, sha1 := buildTarGz(t, map[string]string{"index.html": "<h1>v1</h1>", "assets/app.deadbeef.js": "v1"}, false)
+	tgz1Path := filepath.Join(dir, "r1.tar.gz")
+	sha1Path := filepath.Join(dir, "r1.sha256")
+	_ = os.WriteFile(tgz1Path, tgz1, 0o644)
+	_ = os.WriteFile(sha1Path, []byte(sha1+"  r1.tar.gz\n"), 0o644)
 
-	cfg := testCfg(t)
-	cfg.LandingTarballURL = up.URL + "/site.tgz"
-	cfg.LandingSHA256URL = up.URL + "/site.tgz.sha256"
-	cfg.LandingKeepReleases = 1
+	cfg.LandingTarballURL = "file://" + tgz1Path
+	cfg.LandingSHA256URL = "file://" + sha1Path
 
-	s := NewLandingSyncer(cfg, discardLogger())
-	if rep, err := s.Run(context.Background()); err != nil || !rep.Changed {
-		t.Fatalf("v1 pull failed: %+v %v", rep, err)
+	syncer := NewLandingSyncer(cfg, nil)
+	if syncer.IsReady() {
+		t.Fatal("expected IsReady()=false before initial landing sync")
 	}
-	if rep, err := s.Run(context.Background()); err != nil || rep.Changed {
-		t.Fatalf("expected 304 unchanged: %+v %v", rep, err)
-	}
-	cur.Store(v2)
-	if rep, err := s.Run(context.Background()); err != nil || !rep.Changed || rep.Pruned != 1 {
-		t.Fatalf("v2 pull/prune failed: %+v %v", rep, err)
+	rep1, err := syncer.Run(context.Background())
+	if err != nil || !rep1.Changed || !syncer.IsReady() {
+		t.Fatalf("release 1 failed: rep=%+v err=%v ready=%v", rep1, err, syncer.IsReady())
 	}
 
-	// Path traversal rejected by os.OpenRoot
-	evilPath := filepath.Join(t.TempDir(), "evil.tgz")
-	_ = os.WriteFile(evilPath, buildTarGz(t, map[string]string{"../../escape.txt": "bad", "index.html": "ok"}), 0o644)
-	badCfg := testCfg(t)
-	badCfg.LandingTarballURL = "file://" + evilPath
-	if _, err := NewLandingSyncer(badCfg, discardLogger()).Run(context.Background()); err == nil {
-		t.Fatal("expected os.OpenRoot to reject path traversal")
+	// Release 2: `current` flips to v2 and `previous` points to v1 (preserving in-flight hashed assets!).
+	tgz2, sha2 := buildTarGz(t, map[string]string{"index.html": "<h1>v2</h1>", "assets/app.cafebabe.js": "v2"}, false)
+	tgz2Path := filepath.Join(dir, "r2.tar.gz")
+	sha2Path := filepath.Join(dir, "r2.sha256")
+	_ = os.WriteFile(tgz2Path, tgz2, 0o644)
+	_ = os.WriteFile(sha2Path, []byte(sha2+"  r2.tar.gz\n"), 0o644)
+	syncer.cfg.LandingTarballURL = "file://" + tgz2Path
+	syncer.cfg.LandingSHA256URL = "file://" + sha2Path
+
+	rep2, err := syncer.Run(context.Background())
+	if err != nil || !rep2.Changed {
+		t.Fatalf("release 2 failed: rep=%+v err=%v", rep2, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "previous", "assets", "app.deadbeef.js")); err != nil {
+		t.Fatalf("expected previous symlink to retain v1 asset: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "current", "assets", "app.cafebabe.js")); err != nil {
+		t.Fatalf("expected current symlink to serve v2 asset: %v", err)
 	}
 
-	// Git branch pull + SHA short-circuit
-	if _, err := exec.LookPath("git"); err == nil {
-		repo := t.TempDir()
-		runGit := func(args ...string) {
-			if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v (%s)", args, err, string(out))
-			}
-		}
-		runGit("init", "-b", "gh-pages")
-		_ = os.WriteFile(filepath.Join(repo, "index.html"), []byte("<html>git</html>"), 0o644)
-		runGit("add", ".")
-		runGit("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1")
-
-		gitCfg := testCfg(t)
-		gitCfg.LandingGitRepo = repo
-		gitCfg.LandingGitBranch = "gh-pages"
-		gs := NewLandingSyncer(gitCfg, discardLogger())
-		if rep, err := gs.Run(context.Background()); err != nil || !rep.Changed {
-			t.Fatalf("git pull failed: %+v %v", rep, err)
-		}
-		if rep, err := gs.Run(context.Background()); err != nil || rep.Changed {
-			t.Fatalf("expected git SHA short-circuit: %+v %v", rep, err)
-		}
+	// PAX sparse entry MUST be rejected!
+	tgzSparse, shaSparse := buildTarGz(t, map[string]string{"index.html": "<h1>sparse</h1>"}, true)
+	spPath := filepath.Join(dir, "sparse.tar.gz")
+	spSha := filepath.Join(dir, "sparse.sha256")
+	_ = os.WriteFile(spPath, tgzSparse, 0o644)
+	_ = os.WriteFile(spSha, []byte(shaSparse+"  sparse.tar.gz\n"), 0o644)
+	syncer.cfg.LandingTarballURL = "file://" + spPath
+	syncer.cfg.LandingSHA256URL = "file://" + spSha
+	if _, err := syncer.Run(context.Background()); err == nil {
+		t.Fatal("expected PAX sparse tar entry to be rejected")
 	}
 }

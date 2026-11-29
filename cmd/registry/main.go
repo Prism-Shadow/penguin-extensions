@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,10 +24,10 @@ var (
 type syncTelemetry struct {
 	mu                 sync.RWMutex
 	lastIndexSyncAt    time.Time
-	lastIndexSyncErr   string
+	lastIndexSyncOK    bool
 	lastLandingSyncAt  time.Time
 	lastLandingRelease string
-	lastLandingSyncErr string
+	lastLandingSyncOK  bool
 }
 
 func (t *syncTelemetry) snapshot() map[string]any {
@@ -37,18 +36,14 @@ func (t *syncTelemetry) snapshot() map[string]any {
 	out := map[string]any{}
 	if !t.lastIndexSyncAt.IsZero() {
 		out["lastIndexSyncAt"] = t.lastIndexSyncAt.Format(time.RFC3339)
-	}
-	if t.lastIndexSyncErr != "" {
-		out["lastIndexSyncError"] = t.lastIndexSyncErr
+		out["lastIndexSyncOk"] = t.lastIndexSyncOK
 	}
 	if !t.lastLandingSyncAt.IsZero() {
 		out["lastLandingSyncAt"] = t.lastLandingSyncAt.Format(time.RFC3339)
+		out["lastLandingSyncOk"] = t.lastLandingSyncOK
 	}
 	if t.lastLandingRelease != "" {
 		out["lastLandingRelease"] = t.lastLandingRelease
-	}
-	if t.lastLandingSyncErr != "" {
-		out["lastLandingSyncError"] = t.lastLandingSyncErr
 	}
 	return out
 }
@@ -62,10 +57,11 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = runServe(os.Args[2:])
-	case "sync":
-		err = runSync(os.Args[2:])
-	case "sync-landing":
-		err = runSyncLanding(os.Args[2:])
+	case "check-config":
+		_, err = loadFlagConfig("check-config", os.Args[2:])
+		if err == nil {
+			fmt.Println("config OK")
+		}
 	case "version", "-v", "--version":
 		fmt.Printf("penguin-registry %s (%s)\n", version, commit)
 		return
@@ -87,9 +83,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `penguin-registry - PenguinHarness plugin index, blob router, and landing sync server
 
 Usage:
-  registry serve [--config config.json]        Run HTTP server + background index & landing sync goroutines
-  registry sync [--config config.json]         One-shot index, asset, hot-blob sync & GC
-  registry sync-landing [--config config.json] One-shot static landing pull & atomic symlink swap
+  registry serve [--config config.json]        Run HTTP server + decoupled index/warm/landing goroutines
+  registry check-config [--config config.json] Validate config.json and exit
   registry version                             Print build version
 `)
 }
@@ -110,20 +105,22 @@ func runServe(args []string) error {
 	store := &registry.Store{}
 	tel := &syncTelemetry{}
 
-	if snap, err := store.LoadFile(cfg.IndexFilePath()); err == nil {
-		logger.Info("loaded plugin index", "entries", len(snap.Entries), "allowedUrls", len(snap.ByURL))
+	if snap, err := store.LoadFile(cfg.IndexFilePath(), cfg.MaxIndexBytes, cfg.MaxIndexEntries, cfg.AllowLoopbackUpstream); err == nil {
+		logger.Info("loaded cached plugin index", "entries", len(snap.Entries), "allowedUrls", len(snap.ByURL))
 	} else {
-		logger.Warn("starting without cached index.json; waiting for initial sync", "path", cfg.IndexFilePath(), "err", err)
+		logger.Info("no cached source-matched index.json on startup; waiting for initial background sync")
 	}
 
+	landSyncer := registry.NewLandingSyncer(cfg, logger.With("worker", "landing-sync"))
 	srv := registry.NewServer(cfg, store, logger)
 	srv.SetStatusProvider(tel.snapshot)
+	srv.SetLandingReadiness(landSyncer.IsReady)
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
-		// No WriteTimeout: multi-GB model plugins may stream for extended durations.
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -132,34 +129,60 @@ func runServe(args []string) error {
 
 	if interval := cfg.IndexSyncInterval.Std(); interval > 0 && cfg.IndexSourceURL != "" {
 		idxSyncer := registry.NewIndexSyncer(cfg, logger.With("worker", "index-sync"))
+		warmTrigger := make(chan struct{}, 1)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-warmTrigger:
+					snap := store.Get()
+					if snap == nil {
+						continue
+					}
+					warmCtx, cancel := context.WithTimeout(bgCtx, cfg.SyncTimeout.Std())
+					rep, werr := idxSyncer.WarmAndGC(warmCtx, snap)
+					cancel()
+					if werr != nil {
+						logger.Warn("hot blob warming failed", "err", werr)
+						continue
+					}
+					srv.SetHotBlobCount(rep.HotBlobCount)
+					logger.Info("hot blob warming complete",
+						"hotDownloaded", rep.HotDownloaded,
+						"hotCached", rep.HotAlreadyCached,
+						"hotTotal", rep.HotBlobCount,
+						"gcDeleted", rep.GCDeleted)
+				}
+			}
+		}()
+
 		wg.Add(1)
 		go runLoop(bgCtx, &wg, interval, func(ctx context.Context) {
-			runCtx, cancel := context.WithTimeout(ctx, cfg.SyncTimeout.Std())
+			pubCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 			defer cancel()
-			rep, serr := idxSyncer.Run(runCtx)
+			snap, perr := idxSyncer.PublishIndex(pubCtx)
 			now := time.Now().UTC()
-			if serr != nil {
-				tel.mu.Lock()
-				tel.lastIndexSyncAt, tel.lastIndexSyncErr = now, serr.Error()
-				tel.mu.Unlock()
-				logger.Warn("index sync failed", "err", serr)
+			tel.mu.Lock()
+			tel.lastIndexSyncAt = now
+			tel.lastIndexSyncOK = perr == nil
+			tel.mu.Unlock()
+			if perr != nil {
+				logger.Warn("index publication failed", "err", perr)
 				return
 			}
-			if snap, lerr := store.LoadFile(cfg.IndexFilePath()); lerr != nil {
-				tel.mu.Lock()
-				tel.lastIndexSyncAt, tel.lastIndexSyncErr = now, lerr.Error()
-				tel.mu.Unlock()
-				logger.Error("reload after index sync failed", "err", lerr)
-			} else {
-				tel.mu.Lock()
-				tel.lastIndexSyncAt, tel.lastIndexSyncErr = now, ""
-				tel.mu.Unlock()
-				logger.Info("index sync complete", "entries", len(snap.Entries), "hotDownloaded", rep.HotDownloaded, "hotCached", rep.HotAlreadyCached)
+			store.Set(snap)
+			logger.Info("published plugin index generation", "entries", len(snap.Entries), "etag", snap.ETag)
+			select {
+			case warmTrigger <- struct{}{}:
+			default:
 			}
 		})
 	}
 
-	landSyncer := registry.NewLandingSyncer(cfg, logger.With("worker", "landing-sync"))
 	if interval := cfg.LandingSyncInterval.Std(); interval > 0 && landSyncer.Enabled() {
 		wg.Add(1)
 		go runLoop(bgCtx, &wg, interval, func(ctx context.Context) {
@@ -169,37 +192,16 @@ func runServe(args []string) error {
 			now := time.Now().UTC()
 			tel.mu.Lock()
 			tel.lastLandingSyncAt = now
-			if serr != nil {
-				tel.lastLandingSyncErr = serr.Error()
-				tel.mu.Unlock()
-				logger.Warn("landing sync failed", "err", serr)
-				return
-			}
-			tel.lastLandingSyncErr = ""
+			tel.lastLandingSyncOK = serr == nil
 			if rep.ReleaseID != "" {
 				tel.lastLandingRelease = rep.ReleaseID
 			}
 			tel.mu.Unlock()
+			if serr != nil {
+				logger.Warn("landing sync failed", "err", serr)
+			}
 		})
 	}
-
-	sighup := make(chan os.Signal, 2)
-	signal.Notify(sighup, syscall.SIGHUP)
-	defer signal.Stop(sighup)
-	go func() {
-		for {
-			select {
-			case <-bgCtx.Done():
-				return
-			case <-sighup:
-				if snap, err := store.LoadFile(cfg.IndexFilePath()); err != nil {
-					logger.Error("SIGHUP reload failed", "err", err)
-				} else {
-					logger.Info("reloaded index via SIGHUP", "entries", len(snap.Entries))
-				}
-			}
-		}
-	}()
 
 	stop := make(chan os.Signal, 2)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -207,7 +209,7 @@ func runServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("penguin-registry listening", "addr", cfg.ListenAddr, "serveStatic", cfg.ServeStatic)
+		logger.Info("penguin-registry listening", "addr", cfg.ListenAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -218,8 +220,12 @@ func runServe(args []string) error {
 	select {
 	case serveErr = <-errCh:
 	case sig := <-stop:
-		logger.Info("shutting down", "signal", sig.String())
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		logger.Info("shutting down gracefully", "signal", sig.String())
+		drain := cfg.ShutdownTimeout.Std()
+		if drain <= 0 {
+			drain = 30 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), drain)
 		defer cancel()
 		serveErr = httpSrv.Shutdown(ctx)
 	}
@@ -241,38 +247,4 @@ func runLoop(ctx context.Context, wg *sync.WaitGroup, interval time.Duration, fn
 			fn(ctx)
 		}
 	}
-}
-
-func runSync(args []string) error {
-	cfg, err := loadFlagConfig("sync", args)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.SyncTimeout.Std())
-	defer cancel()
-	rep, err := registry.NewIndexSyncer(cfg, slog.Default()).Run(ctx)
-	if err != nil {
-		return err
-	}
-	return writeJSON(rep)
-}
-
-func runSyncLanding(args []string) error {
-	cfg, err := loadFlagConfig("sync-landing", args)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.SyncTimeout.Std())
-	defer cancel()
-	rep, err := registry.NewLandingSyncer(cfg, slog.Default()).Run(ctx)
-	if err != nil {
-		return err
-	}
-	return writeJSON(rep)
-}
-
-func writeJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
 }

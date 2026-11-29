@@ -1,42 +1,36 @@
 # Penguin Registry (`cmd/registry`)
 
-Lightweight Go binary serving the PenguinHarness plugin index (`/index/`), allowlisted
-release blob mirror (`/blob/`), and static landing-page puller via a single `config.json`.
+Lightweight Go binary serving the PenguinHarness plugin index (`/index/index.json`),
+allowlisted release blob accelerator (`/blob/*`), and immutable static landing-page
+puller via a single `config.json`.
 
-## Configuration (`config.json`)
+## Architecture & Guarantees
 
-Pass `--config /path/to/config.json` (all fields have defaults):
-
-```json
-{
-  "listenAddr": "127.0.0.1:8787",
-  "dataDir": "/srv/penguin",
-  "indexSourceUrl": "https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json",
-  "indexSyncInterval": "10m",
-  "assetsPublicBaseUrl": "https://plugins.penguin.ooo/index",
-  "hotVersionsPerPkg": 2,
-  "hotMaxFileBytes": 134217728,
-  "hotDiskBudgetBytes": 12884901888,
-  "hotRedirectBase": "/blob",
-  "maxColdConcurrency": 16,
-  "maxColdPerIP": 2,
-  "hotPriorityWindow": "5s",
-  "contendedColdBytesPerSec": 8388608,
-  "dailyColdLimitBytes": 0
-}
-```
-
-## Adaptive Bandwidth Policy
-
-- **Idle / solo large downloads (e.g. 30 GB model binaries):** `rate.Inf` (**unlimited**,
-  full line speed). Packages larger than `hotMaxFileBytes` bypass hot disk and stream
-  directly in O(1) RAM.
-- **Hot small packages active:** When a hot package is served within `hotPriorityWindow`
-  (default `5s`), the shared `golang.org/x/time/rate` limiter yields cold streams down to
-  `contendedColdBytesPerSec` (default `8 MiB/s`, well above PenguinHarness's 30s stall
-  threshold), then automatically restores full speed once hot traffic subsides.
-- **Abuse guardrails:** Strict `index.json` exact-URL allowlist (`403` for unlisted URLs)
-  plus `maxColdPerIP` / `maxColdConcurrency` caps (`429` + `Retry-After`).
+- **Single authoritative publisher (decoupled from warming):** One background loop
+  fetches and strictly validates `index.json` (including explicit empty `[]` deny-all
+  generations), persists it durably, and atomically swaps a single `Snapshot` serving
+  both `/index/index.json` and `/blob/*` authorization. A separate goroutine warms hot
+  blobs and runs GC so revocation polls are never blocked by blob downloads.
+- **No allowlist bypass & fail-closed staleness:** Every `/blob/*` request (including
+  `/blob/<key>.tgz`) is authorized against the active `Snapshot` before touching disk
+  or upstream (`403` for unlisted or revoked entries). If index authority exceeds
+  `indexMaxAge`, `/readyz` and `/blob/*` fail closed with `503`.
+- **Adaptive bandwidth policy (`golang.org/x/time/rate`):**
+  - **Idle / solo large downloads (e.g. 30 GB model binaries):** `rate.Inf` (**unlimited**,
+    full line speed). Packages larger than `hotMaxFileBytes` bypass the hot SSD and stream
+    cold in O(1) RAM with rolling stall deadlines and direct upstream request cancellation.
+  - **Active hot GET bodies:** Only when Go actually writes nonempty `200`/`206` hot
+    response body bytes (not `HEAD` or `304`, plus a short monotonic `hotHysteresis`),
+    the shared cold `rate.Limiter` yields to `contendedColdBytesPerSec`, then
+    automatically restores `rate.Inf`.
+  - **Full-object cold delivery:** Hot blobs support `Range`; cold streams deliver full
+    objects (`200 OK`, exact `Content-Length`, zero `Content-Encoding`, `application/octet-stream`)
+    matching PenguinHarness PR #1952.
+- **Graceful shutdown & restarts:** On `SIGTERM`/`SIGINT` (including binary upgrades),
+  the server stops accepting new connections immediately and drains in-flight transfers
+  for up to `shutdownTimeout` (default `30s`). Long cold downloads still active past
+  `shutdownTimeout` will be interrupted and must be retried by the client; schedule
+  restarts around active multi-GB transfers if uninterrupted delivery is required.
 
 ## Build & Test
 

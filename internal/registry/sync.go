@@ -14,8 +14,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+const perBlobWarmTimeout = 2 * time.Minute
 
 type IndexSyncReport struct {
 	EntriesTotal     int   `json:"entriesTotal"`
@@ -25,9 +28,8 @@ type IndexSyncReport struct {
 	HotSkippedSize   int   `json:"hotSkippedSize"`
 	HotSkippedBudget int   `json:"hotSkippedBudget"`
 	HotFailed        int   `json:"hotFailed"`
-	AssetsCached     int   `json:"assetsCached"`
-	AssetsDownloaded int   `json:"assetsDownloaded"`
 	GCDeleted        int   `json:"gcDeleted"`
+	HotBlobCount     int   `json:"hotBlobCount"`
 	HotTotalBytes    int64 `json:"hotTotalBytes"`
 }
 
@@ -36,7 +38,8 @@ type IndexSyncer struct {
 	upstream *UpstreamClient
 	logger   *slog.Logger
 	now      func() time.Time
-	mu       sync.Mutex
+	pubMu    sync.Mutex
+	warmMu   sync.Mutex
 }
 
 func NewIndexSyncer(cfg Config, logger *slog.Logger) *IndexSyncer {
@@ -51,64 +54,55 @@ func NewIndexSyncer(cfg Config, logger *slog.Logger) *IndexSyncer {
 	}
 }
 
-func (s *IndexSyncer) Run(ctx context.Context) (IndexSyncReport, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// PublishIndex streams, strictly validates (byte-limited + row-by-row), and durably persists
+// index.json scoped to IndexSourceURL, returning the new Snapshot independently of blob warming.
+func (s *IndexSyncer) PublishIndex(ctx context.Context) (*Snapshot, error) {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+
+	if err := os.MkdirAll(s.cfg.IndexDir, 0o755); err != nil {
+		return nil, err
+	}
+	snap, err := s.fetchAndBuildSnapshot(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fetch index: %w", err)
+	}
+	if err := atomicPublishFile(s.cfg.IndexFilePath(), snap.RawJSON, 0o644); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// WarmAndGC runs GC, enforces the hot-disk budget + free-space reserve, and caches verified hot blobs.
+func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncReport, error) {
+	s.warmMu.Lock()
+	defer s.warmMu.Unlock()
 
 	var rep IndexSyncReport
-	for _, dir := range []string{s.cfg.IndexDir, s.cfg.BlobsDir, filepath.Join(s.cfg.BlobsDir, ".tmp"), s.cfg.StateDir} {
+	if snap == nil {
+		return rep, nil
+	}
+	rep.EntriesTotal = len(snap.Entries)
+	for _, dir := range []string{s.cfg.BlobsDir, filepath.Join(s.cfg.BlobsDir, ".tmp"), s.cfg.StateDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return rep, err
 		}
 	}
 
-	rawIndex, err := s.fetchBytes(ctx, s.cfg.IndexSourceURL, s.cfg.MaxIndexBytes)
-	if err != nil {
-		return rep, fmt.Errorf("fetch index: %w", err)
-	}
-	entries, err := ParseIndexDocument(rawIndex)
-	if err != nil {
-		return rep, err
-	}
-	if len(entries) == 0 {
-		return rep, errors.New("refusing empty index.json")
-	}
-	rep.EntriesTotal = len(entries)
-
-	finalIndex := rawIndex
-	if s.cfg.MirrorAssets {
-		if rewritten, cached, dl, aerr := s.syncAssets(ctx, rawIndex, entries); aerr == nil {
-			rep.AssetsCached, rep.AssetsDownloaded = cached, dl
-			if rewritten != nil {
-				finalIndex = rewritten
-			}
-		}
-	}
-	if err := atomicWriteFile(s.cfg.IndexFilePath(), finalIndex, 0o644); err != nil {
-		return rep, err
-	}
-
-	desired := planHotBlobs(entries, s.cfg.HotVersionsPerPkg)
+	desired := planHotBlobs(snap.Entries, s.cfg.HotVersionsPerPkg)
 	rep.HotDesired = len(desired)
-	desiredKeys := make(map[string]struct{}, len(desired))
-	for _, d := range desired {
-		desiredKeys[d.key] = struct{}{}
+	desiredRank := make(map[string]int, len(desired))
+	for i, d := range desired {
+		desiredRank[d.key] = i
 	}
 
-	var usedBytes int64
-	existing := map[string]int64{}
-	if des, err := os.ReadDir(s.cfg.BlobsDir); err == nil {
-		for _, de := range des {
-			if !de.IsDir() && strings.HasSuffix(de.Name(), ".tgz") {
-				if info, err := de.Info(); err == nil && info.Mode().IsRegular() {
-					existing[strings.TrimSuffix(de.Name(), ".tgz")] = info.Size()
-					usedBytes += info.Size()
-				}
-			}
-		}
-	}
+	deleted, existing, usedBytes := s.gcAndEnforceBudget(desiredRank)
+	rep.GCDeleted = deleted
 
 	for _, target := range desired {
+		if ctx.Err() != nil {
+			break
+		}
 		if _, ok := existing[target.key]; ok {
 			rep.HotAlreadyCached++
 			continue
@@ -117,7 +111,16 @@ func (s *IndexSyncer) Run(ctx context.Context) (IndexSyncReport, error) {
 			rep.HotSkippedBudget++
 			continue
 		}
-		sz, outcome, dlErr := s.downloadHotBlob(ctx, target, usedBytes)
+		if !hasFreeDiskSpace(s.cfg.BlobsDir, s.cfg.MinFreeDiskBytes) {
+			rep.HotSkippedBudget++
+			s.logger.Warn("skipping hot warming: filesystem free space below reserve", "reserve", s.cfg.MinFreeDiskBytes)
+			break
+		}
+
+		// Bound each individual blob warm attempt so one stalled target cannot starve later packages.
+		blobCtx, cancelBlob := context.WithTimeout(ctx, perBlobWarmTimeout)
+		sz, outcome, dlErr := s.downloadHotBlob(blobCtx, target, usedBytes)
+		cancelBlob()
 		switch outcome {
 		case dlOK:
 			rep.HotDownloaded++
@@ -129,13 +132,13 @@ func (s *IndexSyncer) Run(ctx context.Context) (IndexSyncReport, error) {
 			rep.HotSkippedBudget++
 		default:
 			rep.HotFailed++
-			s.logger.Warn("hot blob sync failed; remains available via cold stream", "pkg", target.name, "version", target.version, "err", dlErr)
+			s.logger.Warn("hot blob warming failed; remains available via cold stream",
+				"pkg", target.name, "version", target.version, "err", dlErr)
 		}
 	}
 
-	deleted, reclaimed := s.gcBlobs(desiredKeys)
-	rep.GCDeleted = deleted
-	rep.HotTotalBytes = max(usedBytes-reclaimed, 0)
+	rep.HotBlobCount = len(existing)
+	rep.HotTotalBytes = usedBytes
 	return rep, nil
 }
 
@@ -151,9 +154,6 @@ func planHotBlobs(entries []Entry, perPkg int) []hotTarget {
 	byPkg := map[string][]Entry{}
 	var pkgs []string
 	for _, e := range entries {
-		if e.Integrity == "" || len(e.Channels) == 0 {
-			continue
-		}
 		if _, ok := byPkg[e.Name]; !ok {
 			pkgs = append(pkgs, e.Name)
 		}
@@ -179,18 +179,7 @@ func planHotBlobs(entries []Entry, perPkg int) []hotTarget {
 				continue
 			}
 			seen[key] = struct{}{}
-			var chs []Channel
-			for _, ch := range e.Channels {
-				if ch.URL != "" && ch.Kind == "github" {
-					chs = append(chs, ch)
-				}
-			}
-			for _, ch := range e.Channels {
-				if ch.URL != "" && ch.Kind != "github" {
-					chs = append(chs, ch)
-				}
-			}
-			out = append(out, hotTarget{e.Name, e.Version, e.Integrity, key, chs})
+			out = append(out, hotTarget{e.Name, e.Version, e.Integrity, key, prioritizeChannels(e.Channels)})
 		}
 	}
 	return out
@@ -214,226 +203,238 @@ func (s *IndexSyncer) downloadHotBlob(ctx context.Context, target hotTarget, use
 	var lastErr error
 
 	for _, ch := range target.channels {
-		resp, err := s.upstream.Do(ctx, http.MethodGet, ch.URL, nil)
+		resp, cancel, err := s.upstream.Do(ctx, http.MethodGet, ch.URL, time.Time{})
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			cancel()
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("%s HTTP %d", ch.Kind, resp.StatusCode)
 			continue
 		}
-		if enc := strings.TrimSpace(strings.ToLower(resp.Header.Get("Content-Encoding"))); enc != "" && enc != "identity" {
+		if !hasNoTransferCompression(resp.Header) {
+			cancel()
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("unexpected Content-Encoding %q", enc)
+			lastErr = errors.New("upstream returned non-identity content-encoding")
 			continue
 		}
-		if resp.ContentLength > 0 {
-			if s.cfg.HotMaxFileBytes > 0 && resp.ContentLength > s.cfg.HotMaxFileBytes {
-				_ = resp.Body.Close()
-				return 0, dlSkipSize, nil
-			}
-			if s.cfg.HotDiskBudgetBytes > 0 && used+resp.ContentLength > s.cfg.HotDiskBudgetBytes {
-				_ = resp.Body.Close()
-				return 0, dlSkipBudget, nil
-			}
+		if resp.ContentLength <= 0 {
+			cancel()
+			_ = resp.Body.Close()
+			return 0, dlSkipSize, nil
+		}
+		if s.cfg.HotMaxFileBytes > 0 && resp.ContentLength > s.cfg.HotMaxFileBytes {
+			cancel()
+			_ = resp.Body.Close()
+			return 0, dlSkipSize, nil
+		}
+		if s.cfg.HotDiskBudgetBytes > 0 && used+resp.ContentLength > s.cfg.HotDiskBudgetBytes {
+			cancel()
+			_ = resp.Body.Close()
+			return 0, dlSkipBudget, nil
+		}
+		if !hasFreeDiskSpace(s.cfg.BlobsDir, s.cfg.MinFreeDiskBytes+resp.ContentLength) {
+			cancel()
+			_ = resp.Body.Close()
+			return 0, dlSkipBudget, nil
 		}
 
 		f, err := os.CreateTemp(tmpDir, target.key+".*.tmp")
 		if err != nil {
+			cancel()
 			_ = resp.Body.Close()
 			return 0, dlFail, err
 		}
 		tmpPath := f.Name()
 
 		h := sha512.New()
-		buf := make([]byte, copyBufSize)
-		var total int64
-		outcome := dlOK
-		for {
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				total += int64(n)
-				if s.cfg.HotMaxFileBytes > 0 && total > s.cfg.HotMaxFileBytes {
-					outcome = dlSkipSize
-					break
-				}
-				if s.cfg.HotDiskBudgetBytes > 0 && used+total > s.cfg.HotDiskBudgetBytes {
-					outcome = dlSkipBudget
-					break
-				}
-				if _, werr := f.Write(buf[:n]); werr != nil {
-					lastErr, outcome = werr, dlFail
-					break
-				}
-				_, _ = h.Write(buf[:n])
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				lastErr, outcome = rerr, dlFail
-				break
-			}
-		}
+		limit := resp.ContentLength
+		n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
+		cancel()
 		_ = resp.Body.Close()
-		if outcome != dlOK {
+		if copyErr != nil || n != limit {
 			_ = f.Close()
 			_ = os.Remove(tmpPath)
-			if outcome == dlSkipSize || outcome == dlSkipBudget {
-				return 0, outcome, nil
-			}
+			lastErr = fmt.Errorf("download truncated (%d vs %d): %v", n, limit, copyErr)
 			continue
 		}
-
 		var sum [sha512.Size]byte
 		h.Sum(sum[:0])
 		if got := IntegrityFromDigest(sum); got != target.integrity {
 			_ = f.Close()
 			_ = os.Remove(tmpPath)
-			lastErr = fmt.Errorf("sha512 mismatch: got %s want %s", got, target.integrity)
+			lastErr = errors.New("sha512 mismatch")
 			continue
 		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
+		if err := commitStagedFile(f, tmpPath, finalPath, 0o644); err != nil {
 			return 0, dlFail, err
 		}
-		_ = f.Close()
-		_ = os.Chmod(tmpPath, 0o644)
-		if err := os.Rename(tmpPath, finalPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return 0, dlFail, err
-		}
-		s.logger.Info("cached verified hot blob", "pkg", target.name, "version", target.version, "bytes", total)
-		return total, dlOK, nil
+		s.logger.Info("cached verified hot blob", "pkg", target.name, "version", target.version, "bytes", n)
+		return n, dlOK, nil
 	}
 	return 0, dlFail, lastErr
 }
 
-func (s *IndexSyncer) syncAssets(ctx context.Context, rawIndex []byte, entries []Entry) ([]byte, int, int, error) {
-	var rawRows []map[string]json.RawMessage
-	if err := json.Unmarshal(rawIndex, &rawRows); err != nil || len(rawRows) != len(entries) {
-		return nil, 0, 0, errors.New("raw index row mismatch")
-	}
-	assetsRoot := filepath.Join(s.cfg.IndexDir, "assets")
-	cached, downloaded, rewrote := 0, 0, false
-	for i, e := range entries {
-		key, err := BlobKeyFromIntegrity(e.Integrity)
-		if err != nil {
-			continue
-		}
-		for _, item := range [2][3]string{{"icon", e.Icon, "icon.svg"}, {"readme", e.Readme, "README.md"}} {
-			field, srcURL, file := item[0], item[1], item[2]
-			if !strings.HasPrefix(srcURL, "https://") && !strings.HasPrefix(srcURL, "http://") {
-				continue
-			}
-			dst := filepath.Join(assetsRoot, "by-key", key, file)
-			if _, err := os.Stat(dst); err == nil {
-				cached++
-			} else {
-				data, err := s.fetchBytes(ctx, srcURL, s.cfg.MaxAssetBytes)
-				if err != nil {
-					continue
-				}
-				if atomicWriteFile(dst, data, 0o644) == nil {
-					downloaded++
-				}
-			}
-			if s.cfg.AssetsPublicBaseURL != "" {
-				if enc, err := json.Marshal(s.cfg.AssetsPublicBaseURL + "/assets/by-key/" + key + "/" + file); err == nil {
-					rawRows[i][field] = enc
-					rewrote = true
-				}
-			}
-		}
-	}
-	if !rewrote {
-		return nil, cached, downloaded, nil
-	}
-	out, err := json.Marshal(rawRows)
-	return out, cached, downloaded, err
-}
-
-func (s *IndexSyncer) gcBlobs(desired map[string]struct{}) (deleted int, reclaimed int64) {
+func (s *IndexSyncer) gcAndEnforceBudget(desiredRank map[string]int) (deleted int, existing map[string]int64, usedBytes int64) {
 	now := s.now()
+	existing = map[string]int64{}
+
 	if tmpEntries, err := os.ReadDir(filepath.Join(s.cfg.BlobsDir, ".tmp")); err == nil {
 		for _, de := range tmpEntries {
-			if info, err := de.Info(); err == nil && now.Sub(info.ModTime()) > time.Hour {
-				_ = os.Remove(filepath.Join(s.cfg.BlobsDir, ".tmp", de.Name()))
-			}
+			_ = os.Remove(filepath.Join(s.cfg.BlobsDir, ".tmp", de.Name()))
 		}
 	}
+
 	markPath := filepath.Join(s.cfg.StateDir, "gc-marked.json")
 	marked := map[string]time.Time{}
 	if raw, err := os.ReadFile(markPath); err == nil {
 		_ = json.Unmarshal(raw, &marked)
 	}
-	next := map[string]time.Time{}
-	if des, err := os.ReadDir(s.cfg.BlobsDir); err == nil {
-		for _, de := range des {
-			if de.IsDir() || !strings.HasSuffix(de.Name(), ".tgz") {
-				continue
-			}
-			key := strings.TrimSuffix(de.Name(), ".tgz")
-			if _, keep := desired[key]; keep {
-				continue
-			}
-			since, ok := marked[key]
-			if !ok {
-				since = now
-			}
-			if now.Sub(since) >= s.cfg.GCGracePeriod.Std() {
-				var sz int64
-				if info, err := de.Info(); err == nil {
-					sz = info.Size()
-				}
-				if os.Remove(filepath.Join(s.cfg.BlobsDir, de.Name())) == nil {
-					deleted++
-					reclaimed += sz
-				}
+	nextMarked := map[string]time.Time{}
+
+	des, err := os.ReadDir(s.cfg.BlobsDir)
+	if err != nil {
+		return 0, existing, 0
+	}
+	for _, de := range des {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".tgz") {
+			continue
+		}
+		key := strings.TrimSuffix(de.Name(), ".tgz")
+		info, ierr := de.Info()
+		if ierr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, wanted := desiredRank[key]; wanted {
+			existing[key] = info.Size()
+			usedBytes += info.Size()
+			continue
+		}
+		since, ok := marked[key]
+		if !ok {
+			since = now
+		}
+		if now.Sub(since) >= s.cfg.GCGracePeriod.Std() {
+			rmErr := os.Remove(filepath.Join(s.cfg.BlobsDir, de.Name()))
+			if rmErr == nil || os.IsNotExist(rmErr) {
+				deleted++
 			} else {
-				next[key] = since
+				// Keep failed deletions counted in budget & marked for retry.
+				nextMarked[key] = since
+				existing[key] = info.Size()
+				usedBytes += info.Size()
+			}
+		} else {
+			nextMarked[key] = since
+			existing[key] = info.Size()
+			usedBytes += info.Size()
+		}
+	}
+
+	if s.cfg.HotDiskBudgetBytes > 0 && usedBytes > s.cfg.HotDiskBudgetBytes {
+		type victim struct {
+			key  string
+			rank int
+			size int64
+		}
+		var victims []victim
+		for k, sz := range existing {
+			rank, ok := desiredRank[k]
+			if !ok {
+				rank = 1 << 30
+			}
+			victims = append(victims, victim{k, rank, sz})
+		}
+		sort.Slice(victims, func(i, j int) bool { return victims[i].rank > victims[j].rank })
+		for _, v := range victims {
+			if usedBytes <= s.cfg.HotDiskBudgetBytes {
+				break
+			}
+			rmErr := os.Remove(filepath.Join(s.cfg.BlobsDir, v.key+".tgz"))
+			if rmErr == nil || os.IsNotExist(rmErr) {
+				delete(existing, v.key)
+				delete(nextMarked, v.key)
+				usedBytes -= v.size
+				deleted++
 			}
 		}
 	}
-	if raw, err := json.Marshal(next); err == nil {
-		_ = atomicWriteFile(markPath, raw, 0o644)
+
+	if raw, err := json.Marshal(nextMarked); err == nil {
+		_ = atomicPublishFile(markPath, raw, 0o644)
 	}
-	return deleted, reclaimed
+	return deleted, existing, usedBytes
 }
 
-func (s *IndexSyncer) fetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
-	if strings.HasPrefix(rawURL, "file://") {
-		return os.ReadFile(strings.TrimPrefix(rawURL, "file://"))
+func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, error) {
+	if strings.HasPrefix(s.cfg.IndexSourceURL, "file://") {
+		p := strings.TrimPrefix(s.cfg.IndexSourceURL, "file://")
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if s.cfg.MaxIndexBytes > 0 {
+			if info, serr := f.Stat(); serr == nil && info.Size() > s.cfg.MaxIndexBytes {
+				return nil, fmt.Errorf("index size %d exceeds max %d", info.Size(), s.cfg.MaxIndexBytes)
+			}
+		}
+		return BuildSnapshotFromReader(f, s.cfg.MaxIndexBytes, s.cfg.MaxIndexEntries, s.cfg.AllowLoopbackUpstream)
 	}
-	resp, err := s.upstream.Do(ctx, http.MethodGet, rawURL, nil)
+	resp, cancel, err := s.upstream.Do(ctx, http.MethodGet, s.cfg.IndexSourceURL, time.Time{})
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	r := io.Reader(resp.Body)
-	if maxBytes > 0 {
-		if resp.ContentLength > maxBytes {
-			return nil, fmt.Errorf("response %d exceeds limit %d", resp.ContentLength, maxBytes)
-		}
-		r = io.LimitReader(resp.Body, maxBytes+1)
+	if s.cfg.MaxIndexBytes > 0 && resp.ContentLength > s.cfg.MaxIndexBytes {
+		return nil, fmt.Errorf("index size %d exceeds max %d", resp.ContentLength, s.cfg.MaxIndexBytes)
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("response exceeded %d bytes", maxBytes)
-	}
-	return data, nil
+	return BuildSnapshotFromReader(resp.Body, s.cfg.MaxIndexBytes, s.cfg.MaxIndexEntries, s.cfg.AllowLoopbackUpstream)
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+func hasFreeDiskSpace(dir string, required int64) bool {
+	if required <= 0 {
+		return true
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return false // fail closed when free-space check fails
+	}
+	return uint64(st.Bavail)*uint64(st.Bsize) >= uint64(required)
+}
+
+func commitStagedFile(f *os.File, tmpPath, finalPath string, perm os.FileMode) error {
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	syncDir(filepath.Dir(finalPath))
+	return nil
+}
+
+func atomicPublishFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -441,22 +442,18 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
+	tmpPath := f.Name()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+	return commitStagedFile(f, tmpPath, path, perm)
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
-	_ = f.Close()
-	_ = os.Chmod(tmp, perm)
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
