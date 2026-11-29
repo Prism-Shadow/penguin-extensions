@@ -97,6 +97,12 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 		t.Fatal("expected duplicate/case-variant nested channel field to be rejected")
 	}
 
+	// Null / empty author elements rejected.
+	nullAuthor := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":[null],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}]`, integ)
+	if _, err := BuildSnapshot([]byte(nullAuthor), 100, false); err == nil {
+		t.Fatal("expected null author entry to be rejected")
+	}
+
 	// Row-by-row maxEntries limit enforced while streaming.
 	row := fmt.Sprintf(`{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}`, integ)
 	threeRows := "[" + row + "," + row + "," + row + "]"
@@ -402,7 +408,7 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 	payload := bytes.Repeat([]byte("W"), 4096)
 	integ, key := makeBlobFixture(payload)
 
-	warmStarted := make(chan struct{})
+	warmStarted := make(chan struct{}, 1)
 	releaseWarm := make(chan struct{})
 	var blobServer *httptest.Server
 	blobServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -444,7 +450,11 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 		defer wg.Done()
 		_, _ = syncer.WarmAndGC(context.Background(), snap1)
 	}()
-	<-warmStarted
+	select {
+	case <-warmStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for warm pass to start")
+	}
 
 	// While WarmAndGC is blocked, PublishIndex #2 MUST complete concurrently without waiting on WarmAndGC!
 	pubDone := make(chan error, 1)
@@ -612,5 +622,139 @@ func TestLandingSyncer_PreviousSymlink_SparseRejection_AndReadyCheck(t *testing.
 	syncer.cfg.LandingSHA256URL = "file://" + spSha
 	if _, err := syncer.Run(context.Background()); err == nil {
 		t.Fatal("expected PAX sparse tar entry to be rejected")
+	}
+}
+
+func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.T) {
+	// 1. Tampered origin (same Content-Length, different bytes) MUST abort 1 byte short before completing 200 OK.
+	good := bytes.Repeat([]byte("V"), 16*1024)
+	tampered := bytes.Repeat([]byte("X"), 16*1024)
+	integGood, keyGood := makeBlobFixture(good)
+
+	// 2. >64 MiB streaming fixture (65 MiB) verified end-to-end with SHA-512 in O(1) RAM.
+	const bigSize = 65 * 1024 * 1024
+	chunk64K := bytes.Repeat([]byte("M"), 64*1024)
+	hBig := sha512.New()
+	for rem := bigSize; rem > 0; {
+		n := min(rem, len(chunk64K))
+		_, _ = hBig.Write(chunk64K[:n])
+		rem -= n
+	}
+	var sumBig [sha512.Size]byte
+	hBig.Sum(sumBig[:0])
+	integBig := IntegrityFromDigest(sumBig)
+	keyBig, _ := BlobKeyFromIntegrity(integBig)
+
+	integZero, keyZero := makeBlobFixture([]byte("nonempty"))
+	integLoop, keyLoop := makeBlobFixture([]byte("redir"))
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tampered.tgz":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(tampered)))
+			_, _ = w.Write(tampered)
+		case "/big.tgz":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", bigSize))
+			for rem := bigSize; rem > 0; {
+				n := min(rem, len(chunk64K))
+				if _, err := w.Write(chunk64K[:n]); err != nil {
+					return
+				}
+				rem -= n
+			}
+		case "/zero.tgz":
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case "/loop.tgz":
+			http.Redirect(w, r, "/loop.tgz", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.AllowLoopbackUpstream = true
+	cfg.MaxRedirects = 3
+	cfg.Normalize()
+
+	store := &Store{}
+	snap, err := BuildSnapshot(makeIndexJSON([]Entry{
+		{Name: "tamper", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integGood, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/tampered.tgz"}}},
+		{Name: "big", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integBig, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/big.tgz"}}},
+		{Name: "zero", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integZero, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/zero.tgz"}}},
+		{Name: "loop", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integLoop, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/loop.tgz"}}},
+	}), 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Set(snap)
+
+	srv := NewServer(cfg, store, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Tampered upstream must fail mid-stream (incomplete body, never full Content-Length).
+	respT, err := http.Get(ts.URL + "/blob/" + keyGood + ".tgz")
+	if err == nil {
+		gotT, rerr := io.ReadAll(respT.Body)
+		respT.Body.Close()
+		if rerr == nil && len(gotT) == len(tampered) {
+			t.Fatalf("tampered cold stream completed cleanly with %d bytes; expected abort before final byte", len(gotT))
+		}
+	}
+
+	// Zero-length 200 rejected (502).
+	respZ, err := http.Get(ts.URL + "/blob/" + keyZero + ".tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respZ.Body.Close()
+	if respZ.StatusCode != http.StatusBadGateway {
+		t.Fatalf("zero-length upstream got %d want 502", respZ.StatusCode)
+	}
+
+	// Redirect loop exceeding MaxRedirects rejected (502).
+	respL, err := http.Get(ts.URL + "/blob/" + keyLoop + ".tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respL.Body.Close()
+	if respL.StatusCode != http.StatusBadGateway {
+		t.Fatalf("redirect loop got %d want 502", respL.StatusCode)
+	}
+
+	// >64 MiB (65 MiB) cold stream succeeds with exact Content-Length, zero Content-Encoding, and valid SHA-512.
+	respBig, err := http.Get(ts.URL + "/blob/" + keyBig + ".tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respBig.Body.Close()
+	if respBig.StatusCode != http.StatusOK || respBig.Header.Get("Content-Encoding") != "" || respBig.ContentLength != bigSize {
+		t.Fatalf("65 MiB cold headers invalid: status=%d ce=%q cl=%d", respBig.StatusCode, respBig.Header.Get("Content-Encoding"), respBig.ContentLength)
+	}
+	gotHash := sha512.New()
+	nBig, err := io.Copy(gotHash, respBig.Body)
+	if err != nil || nBig != bigSize {
+		t.Fatalf("65 MiB cold stream read=%d err=%v", nBig, err)
+	}
+	var gotSum [sha512.Size]byte
+	gotHash.Sum(gotSum[:0])
+	if IntegrityFromDigest(gotSum) != integBig {
+		t.Fatal("65 MiB cold stream SHA-512 mismatch")
+	}
+
+	// HTTPS -> HTTP downgrade redirect rejected by UpstreamClient.
+	httpsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1/downgrade.tgz", http.StatusFound)
+	}))
+	defer httpsUp.Close()
+	uc := NewUpstreamClient(cfg)
+	uc.http.Transport = httpsUp.Client().Transport
+	if _, _, err := uc.Do(context.Background(), http.MethodGet, httpsUp.URL+"/start.tgz", time.Now().Add(5*time.Second)); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected https->http downgrade rejection, got %v", err)
 	}
 }

@@ -356,6 +356,11 @@ func validateAndIndexEntry(
 	if strings.TrimSpace(e.Description) == "" || strings.TrimSpace(e.License) == "" || len(e.Authors) == 0 {
 		return fmt.Errorf("entry[%d] (%s@%s): missing description, license, or authors", i, e.Name, e.Version)
 	}
+	for _, a := range e.Authors {
+		if strings.TrimSpace(a) == "" {
+			return fmt.Errorf("entry[%d] (%s@%s): empty or null author entry", i, e.Name, e.Version)
+		}
+	}
 	if len(e.Channels) == 0 {
 		return fmt.Errorf("entry[%d] (%s@%s): missing channels", i, e.Name, e.Version)
 	}

@@ -162,6 +162,9 @@ func (c *Config) Normalize() {
 	if c.LandingRoot == "" {
 		c.LandingRoot = filepath.Join(c.DataDir, "landing")
 	}
+	if abs, err := filepath.Abs(c.LandingRoot); err == nil {
+		c.LandingRoot = abs
+	}
 }
 
 func (c Config) Validate() error {
@@ -176,6 +179,12 @@ func (c Config) Validate() error {
 	}
 	if c.MaxColdPerIP > c.MaxColdConcurrency {
 		return fmt.Errorf("maxColdPerIP (%d) must be <= maxColdConcurrency (%d)", c.MaxColdPerIP, c.MaxColdConcurrency)
+	}
+	if c.MaxIndexBytes <= 0 || c.MaxIndexEntries <= 0 {
+		return fmt.Errorf("maxIndexBytes and maxIndexEntries must be > 0")
+	}
+	if c.UpstreamHeaderTimeout.Std() <= 0 || c.StreamStallTimeout.Std() <= 0 {
+		return fmt.Errorf("upstreamHeaderTimeout and streamStallTimeout must be > 0")
 	}
 	if c.MaxRedirects < 0 || c.MaxRedirects > 10 {
 		return fmt.Errorf("maxRedirects must be in [0, 10]")

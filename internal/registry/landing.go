@@ -51,7 +51,7 @@ func NewLandingSyncer(cfg Config, logger *slog.Logger) *LandingSyncer {
 }
 
 func (s *LandingSyncer) Enabled() bool {
-	return s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != ""
+	return s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "" && s.cfg.LandingSyncInterval.Std() > 0
 }
 
 // IsReady returns true when landing is disabled, or when `current` resolves to a complete release.
@@ -152,7 +152,9 @@ func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 	if s.cfg.LandingKeepReleases >= 2 {
 		if oldCurrent, err := filepath.EvalSymlinks(currentLink); err == nil && isCompleteRelease(oldCurrent) {
 			if newReal, rerr := filepath.EvalSymlinks(target); rerr == nil && oldCurrent != newReal {
-				_ = atomicSwapSymlink(s.cfg.LandingRoot, previousLink, oldCurrent, s.now().UnixNano())
+				if err := atomicSwapSymlink(s.cfg.LandingRoot, previousLink, oldCurrent, s.now().UnixNano()); err != nil {
+					return LandingSyncReport{}, fmt.Errorf("update previous symlink: %w", err)
+				}
 			}
 		}
 	} else {
@@ -371,6 +373,11 @@ func (s *LandingSyncer) extractTarGz(ctx context.Context, tgzPath, dstDir string
 		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			// Drain remaining gzip bytes through the same bounded reader so gzip CRC/ISIZE trailers
+			// and any trailing decompressed bytes after the tar EOF marker are strictly verified.
+			if _, derr := io.Copy(io.Discard, decompressed); derr != nil {
+				return fmt.Errorf("validate landing gzip trailer: %w", derr)
+			}
 			if limited != nil && limited.N == 0 {
 				return errors.New("landing archive exceeds decompressed size limit")
 			}

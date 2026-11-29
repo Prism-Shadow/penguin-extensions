@@ -3,6 +3,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -656,7 +657,10 @@ func (d *deadlineBodyWriter) Write(p []byte) (int, error) {
 }
 
 func (d *deadlineBodyWriter) finish() {
-	_ = http.NewResponseController(d.ResponseWriter).SetWriteDeadline(time.Time{})
+	rc := http.NewResponseController(d.ResponseWriter)
+	_ = rc.SetWriteDeadline(time.Now().Add(d.stall))
+	_ = rc.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
 }
 
 func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob AllowedBlob, channels []Channel) {
@@ -711,7 +715,7 @@ func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob Allowed
 			_ = cand.Body.Close()
 			continue
 		}
-		if !hasNoTransferCompression(cand.Header) || cand.ContentLength < 0 {
+		if !hasNoTransferCompression(cand.Header) || cand.ContentLength <= 0 {
 			cancel()
 			_ = cand.Body.Close()
 			continue
@@ -769,7 +773,7 @@ func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob Allowed
 		return
 	}
 
-	written, copyErr := s.copyColdWithDeadlines(r.Context(), w, resp.Body, cancelReq, buf, firstN, firstEOF)
+	written, copyErr := s.copyColdWithDeadlines(r.Context(), w, resp.Body, cancelReq, buf, firstN, firstEOF, resp.ContentLength, blob.Integrity)
 	if copyErr != nil || written != resp.ContentLength {
 		if r.Context().Err() == nil {
 			s.logger.Warn("cold stream aborted mid-body", "pkg", blob.Name, "version", blob.Version, "written", written, "expected", resp.ContentLength, "err", copyErr)
@@ -778,8 +782,10 @@ func (s *Server) coldStream(w http.ResponseWriter, r *http.Request, blob Allowed
 	}
 }
 
-// copyColdWithDeadlines flushes the initial prefetched chunk immediately, then streams the rest
-// with rolling read/write stall deadlines and periodic flushes so clients never stall inside buffers.
+// copyColdWithDeadlines streams in O(1) RAM with rolling read/write stall deadlines, periodic
+// flushes, and incremental SHA-512 verification: it holds back the final 1 byte of the object
+// until the full stream length and SHA-512 match expectedIntegrity, aborting 1 byte short on
+// mismatch so a tampered upstream can never produce a complete 200 OK response.
 func (s *Server) copyColdWithDeadlines(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -788,18 +794,31 @@ func (s *Server) copyColdWithDeadlines(
 	buf []byte,
 	firstN int,
 	firstEOF bool,
+	expectedLen int64,
+	expectedIntegrity string,
 ) (int64, error) {
 	stall := s.stallDuration()
 	rc := http.NewResponseController(w)
+	h := sha512.New()
 
-	var total int64
-	var lastFlush time.Time
+	var (
+		total     int64
+		readTotal int64
+		hasHold   bool
+		holdByte  byte
+		lastFlush time.Time
+	)
 
-	writeChunk := func(p []byte, forceFlush bool) error {
+	writeRaw := func(p []byte, forceFlush bool) error {
+		if len(p) == 0 {
+			return nil
+		}
 		if err := s.limiter.WaitCold(ctx, len(p)); err != nil {
 			return err
 		}
-		_ = rc.SetWriteDeadline(time.Now().Add(stall))
+		if err := rc.SetWriteDeadline(time.Now().Add(stall)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
 		nw, werr := w.Write(p)
 		total += int64(nw)
 		if werr != nil {
@@ -807,22 +826,63 @@ func (s *Server) copyColdWithDeadlines(
 		}
 		now := time.Now()
 		if forceFlush || lastFlush.IsZero() || now.Sub(lastFlush) >= time.Second {
-			_ = rc.Flush()
+			if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+				return ferr
+			}
 			lastFlush = now
 		}
 		return nil
 	}
 
+	// Process incoming chunk: hash all bytes, flush any previously held byte if more bytes
+	// arrived, and always keep the very last byte buffered until EOF + SHA-512 verification.
+	processChunk := func(p []byte, forceFlush bool) error {
+		if len(p) == 0 {
+			return nil
+		}
+		readTotal += int64(len(p))
+		if readTotal > expectedLen {
+			return fmt.Errorf("upstream exceeded declared Content-Length (%d > %d)", readTotal, expectedLen)
+		}
+		_, _ = h.Write(p)
+		if hasHold {
+			if err := writeRaw([]byte{holdByte}, false); err != nil {
+				return err
+			}
+		}
+		holdByte = p[len(p)-1]
+		hasHold = true
+		if len(p) > 1 {
+			if err := writeRaw(p[:len(p)-1], forceFlush); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	finishStream := func() (int64, error) {
+		if readTotal != expectedLen || !hasHold {
+			return total, fmt.Errorf("upstream truncated (%d != %d)", readTotal, expectedLen)
+		}
+		var sum [sha512.Size]byte
+		h.Sum(sum[:0])
+		if got := IntegrityFromDigest(sum); got != expectedIntegrity {
+			return total, errors.New("cold stream sha512 mismatch; aborting before final byte")
+		}
+		if err := writeRaw([]byte{holdByte}, true); err != nil {
+			return total, err
+		}
+		_ = rc.SetWriteDeadline(time.Time{})
+		return total, nil
+	}
+
 	if firstN > 0 {
-		if err := writeChunk(buf[:firstN], true); err != nil {
+		if err := processChunk(buf[:firstN], true); err != nil {
 			return total, err
 		}
 		if firstEOF {
-			_ = rc.SetWriteDeadline(time.Time{})
-			return total, nil
+			return finishStream()
 		}
-	} else {
-		_ = rc.Flush()
 	}
 
 	readTimer := time.AfterFunc(stall, cancelUpstream)
@@ -833,14 +893,12 @@ func (s *Server) copyColdWithDeadlines(
 		n, rerr := body.Read(buf)
 		if n > 0 {
 			readTimer.Stop()
-			if err := writeChunk(buf[:n], false); err != nil {
+			if err := processChunk(buf[:n], false); err != nil {
 				return total, err
 			}
 		}
 		if rerr == io.EOF {
-			_ = rc.Flush()
-			_ = rc.SetWriteDeadline(time.Time{})
-			return total, nil
+			return finishStream()
 		}
 		if rerr != nil {
 			return total, rerr
