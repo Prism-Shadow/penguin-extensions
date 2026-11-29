@@ -1,0 +1,16 @@
+name = "@kebbboy/rsiagent"
+version = "0.2.0"
+title = "RSIAgent Toolkit"
+title_zh = "RSIAgent 自进化工具包"
+description = "RSIAgent exploration and frozen memory for PenguinHarness."
+description_zh = "先广后深探索，复用冻结记忆。"
+authors = ["KeBbboy"]
+license = "Apache-2.0"
+repository = "https://github.com/KeBbboy/rsiagent-rsi-toolkit"
+categories = ["rsi"]
+owners = ["KeBbboy"]
+integrity = "sha512-7GFom7osoyM3NT4rAxZjjZuQYyLJTed8JEOc5iKwgDQK5psP6WNZnRI5rGda3vswOyH4I9jsHJCbCFYBGPb8gQ=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/KeBbboy/rsiagent-rsi-toolkit/releases/download/v0.2.0/kebbboy-rsiagent-0.2.0.tgz"
