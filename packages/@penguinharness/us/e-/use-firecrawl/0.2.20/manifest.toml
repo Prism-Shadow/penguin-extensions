@@ -16,3 +16,6 @@ integrity = "sha512-XZ5H9IfhY1SYGEoqg11+f0UqbIuStMD9Vv2gkMq+LLMc+t5fHUwws3+bBjX3
 [[channels]]
 kind = "github"
 url = "https://github.com/Prism-Shadow/penguin-harness-apps/releases/download/v2026.11.28/use-firecrawl-0.2.20.tgz"
+
+[[channels]]
+kind = "npm"
