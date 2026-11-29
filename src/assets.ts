@@ -1,17 +1,11 @@
 /**
- * The card and readme assets the Pages site serves for each listed entry.
+ * The card, readme, and interface table assets the index serves for each listed entry.
  *
- * An entry names no icon and no readme of its own: what the card draws and the detail view
- * shows is whatever the package itself carries — its `icon.svg` and its `README.md` at the
- * package root. The build downloads the one tarball the entry's manifest pins (its channels
- * all serve those same bytes; the `integrity` is what they are checked against before
- * anything is kept), reads those two files, and keeps them in the published tree, so a
- * deployment's server fetches them from this site — a cache of the package's own bytes —
- * rather than from wherever the package happens to live. An entry whose package ships
- * neither file simply carries no URL.
- *
- * Downloads are cached content-addressed under `.assets/` (gitignored): a rebuild of an
- * unchanged tree re-serves the files it already has and fetches nothing.
+ * Extracts `icon.svg`, `README.md`, and `ifaces.json` from the tarball pinned by the
+ * entry's `integrity` into a content-addressed cache directory keyed by
+ * `entryKey(manifest.integrity)`, and computes a `sha512` integrity pin for every
+ * extracted asset (`iconIntegrity`, `readmeIntegrity`, `ifacesIntegrity`) so servers
+ * verify every fetched asset rather than trusting raw URLs.
  */
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -20,7 +14,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { Manifest } from "@prismshadow/penguin-plugin-index";
+import { entryKey, type Manifest } from "@prismshadow/penguin-plugin-index";
 import { npmTarballUrl } from "./lib/channels.js";
 
 const execFileAsync = promisify(execFile);
@@ -37,16 +31,22 @@ export const PAGES_BASE_URL = (
   process.env.PAGES_BASE_URL ?? "https://prism-shadow.github.io/penguin-harness-plugins"
 ).replace(/\/+$/, "");
 
-/** The two files an entry's card and detail view are drawn from, at the package root. */
-const WANTED = ["icon.svg", "README.md"] as const;
+/** Package-root files extracted into the published asset tree. */
+const WANTED = ["icon.svg", "README.md", "ifaces.json"] as const;
+const EXTRACTED_MARKER = ".extracted";
 
 export type WantedFile = (typeof WANTED)[number];
 
 export interface EntryAssets {
-  /** URL of the served `icon.svg`, when the package carries one. */
+  /** URL and sha512 integrity of the served `icon.svg`, when the package carries one. */
   icon?: string;
-  /** URL of the served `README.md`, when the package carries one. */
+  iconIntegrity?: string;
+  /** URL and sha512 integrity of the served `README.md`, when the package carries one. */
   readme?: string;
+  readmeIntegrity?: string;
+  /** URL and sha512 integrity of the served `ifaces.json`, when the package carries one. */
+  ifaces?: string;
+  ifacesIntegrity?: string;
 }
 
 /** sha512 as npm's integrity spells it, of the bytes the channel serves. */
@@ -86,6 +86,7 @@ async function extract(bytes: Uint8Array, dest: string): Promise<void> {
       const from = path.join(staging, "package", file);
       if (fs.existsSync(from)) await fsp.copyFile(from, path.join(dest, file));
     }
+    await fsp.writeFile(path.join(dest, EXTRACTED_MARKER), "ok\n");
   } finally {
     await fsp.rm(staging, { recursive: true, force: true });
   }
@@ -96,19 +97,25 @@ export interface AssetOptions {
 }
 
 /**
- * Fills the published tree's asset cache for one entry and answers the URLs it will be
- * served at. The cache directory is content-addressed by the entry's `integrity`, so a
- * rebuild of an unchanged entry copies what it already has and a changed package is a new
- * directory.
+ * Fills the published tree's asset cache for one entry and answers the URLs and sha512
+ * integrities it will be served with. The cache directory is content-addressed by
+ * `entryKey(manifest.integrity)`, so an unchanged entry fetches nothing (even when it ships
+ * no icon or README) and a changed tarball lands in a separate directory.
  */
 export async function collectAssets(
   manifest: Manifest,
   cacheRoot: string,
   { fetchImpl = fetch }: AssetOptions = {},
 ): Promise<EntryAssets> {
-  const dir = path.join(cacheRoot, manifest.name, manifest.version);
-  const have = async (file: WantedFile) => fs.existsSync(path.join(dir, file));
-  if (!(await have("icon.svg")) && !(await have("README.md"))) {
+  const key = entryKey(manifest.integrity);
+  if (key === null) {
+    throw new Error(
+      `${manifest.name}@${manifest.version}: invalid integrity "${manifest.integrity}"`,
+    );
+  }
+  const dir = path.join(cacheRoot, manifest.name, manifest.version, key);
+  const have = (file: string) => fs.existsSync(path.join(dir, file));
+  if (!have(EXTRACTED_MARKER)) {
     const bytes = await download(tarballUrl(manifest), fetchImpl);
     if (bytes.byteLength === 0 || integrityOf(bytes) !== manifest.integrity) {
       throw new Error(
@@ -117,9 +124,19 @@ export async function collectAssets(
     }
     await extract(bytes, dir);
   }
-  const base = `${PAGES_BASE_URL}/assets/${manifest.name}/${manifest.version}`;
-  return {
-    ...((await have("icon.svg")) ? { icon: `${base}/icon.svg` } : {}),
-    ...((await have("README.md")) ? { readme: `${base}/README.md` } : {}),
-  };
+  const base = `${PAGES_BASE_URL}/assets/${manifest.name}/${manifest.version}/${key}`;
+  const out: EntryAssets = {};
+  if (have("icon.svg")) {
+    out.icon = `${base}/icon.svg`;
+    out.iconIntegrity = integrityOf(await fsp.readFile(path.join(dir, "icon.svg")));
+  }
+  if (have("README.md")) {
+    out.readme = `${base}/README.md`;
+    out.readmeIntegrity = integrityOf(await fsp.readFile(path.join(dir, "README.md")));
+  }
+  if (have("ifaces.json")) {
+    out.ifaces = `${base}/ifaces.json`;
+    out.ifacesIntegrity = integrityOf(await fsp.readFile(path.join(dir, "ifaces.json")));
+  }
+  return out;
 }

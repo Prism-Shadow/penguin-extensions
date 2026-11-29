@@ -35,6 +35,8 @@ import {
   MAX_DESCRIPTION_LENGTH,
   MAX_KEYWORDS,
   MAX_KEYWORD_LENGTH,
+  MAX_TAGS,
+  isValidMarketTag,
 } from "./vocabulary.js";
 
 /** The directory of the index repository that holds the entries. */
@@ -61,6 +63,8 @@ export interface Manifest {
   /** The card description in Chinese, beside `description`. */
   description_zh?: string;
   keywords?: string[];
+  /** Flat atomic discovery tags (e.g. "internal", "target:x86_64-unknown-linux-gnu"). Never FeatureExpr. */
+  tags?: string[];
   categories: string[];
   /** GitHub handles allowed to change this entry and to add entries under its name. */
   owners: string[];
@@ -101,6 +105,7 @@ const KNOWN_KEYS = new Set([
   "title_zh",
   "description_zh",
   "keywords",
+  "tags",
   "categories",
   "owners",
   "yanked",
@@ -273,6 +278,27 @@ export function parseManifest(source: string, file: string): Manifest {
     }
   }
 
+  let tags: string[] | undefined;
+  if (raw.tags !== undefined) {
+    const list = asStringArray(raw.tags);
+    if (list === null) {
+      problems.push(`"tags" must be an array of strings`);
+    } else {
+      if (list.length > MAX_TAGS) problems.push(`at most ${MAX_TAGS} tags`);
+      if (new Set(list).size !== list.length) {
+        problems.push(`"tags" must not repeat a tag`);
+      }
+      for (const tag of list) {
+        if (!isValidMarketTag(tag)) {
+          problems.push(
+            `tag "${tag}" must be a flat atomic tag ("internal" or namespace:value), never a boolean expression`,
+          );
+        }
+      }
+      tags = list;
+    }
+  }
+
   const categories = asStringArray(raw.categories);
   if (categories === null || categories.length === 0) {
     problems.push(`"categories" is required and must list at least one category`);
@@ -360,11 +386,16 @@ export function parseManifest(source: string, file: string): Manifest {
           seenKinds.add(kind);
         }
         const isNpm = kind === "npm";
+        const isGithub = kind === "github";
         const url = table.url;
+        const isGithubHost = (u: string): boolean =>
+          u.startsWith("https://github.com/") || u.startsWith("https://raw.githubusercontent.com/");
         const urlOk =
           isNpm === true
             ? url === undefined
-            : typeof url === "string" && url.startsWith("https://");
+            : typeof url === "string" &&
+              url.startsWith("https://") &&
+              (!isGithub || isGithubHost(url));
         if (isNpm) {
           if (url !== undefined) {
             problems.push(
@@ -373,6 +404,10 @@ export function parseManifest(source: string, file: string): Manifest {
           }
         } else if (typeof url !== "string" || !url.startsWith("https://")) {
           problems.push(`channels[${i}].url must be an https URL`);
+        } else if (isGithub && !isGithubHost(url)) {
+          problems.push(
+            `channels[${i}].url for the "github" channel must be hosted on github.com or raw.githubusercontent.com`,
+          );
         } else if (seenUrls.has(url)) {
           problems.push(`channels[${i}].url repeats an earlier channel's URL`);
         } else {
@@ -426,6 +461,7 @@ export function parseManifest(source: string, file: string): Manifest {
     ...(typeof raw.title_zh === "string" ? { title_zh: raw.title_zh } : {}),
     ...(typeof raw.description_zh === "string" ? { description_zh: raw.description_zh } : {}),
     ...(keywords !== undefined ? { keywords } : {}),
+    ...(tags !== undefined ? { tags } : {}),
     categories: categories as string[],
     owners: owners as string[],
     ...(yanked !== undefined ? { yanked } : {}),

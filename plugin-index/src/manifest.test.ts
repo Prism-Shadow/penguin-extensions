@@ -281,3 +281,33 @@ describe("the reviewed Transport Ship release", () => {
     ]);
   });
 });
+
+describe("parseManifest tags and github channel host", () => {
+  it("accepts flat atomic tags including standard target triples", () => {
+    const manifest = parseManifest(
+      `${VALID.replace(
+        "[[channels]]",
+        'tags = ["internal", "target:x86_64-unknown-linux-gnu"]\n\n[[channels]]',
+      )}`,
+      FILE,
+    );
+    expect(manifest.tags).toEqual(["internal", "target:x86_64-unknown-linux-gnu"]);
+  });
+
+  it("rejects boolean expressions and duplicates in tags", () => {
+    expect(
+      problemsOf(VALID.replace("[[channels]]", 'tags = ["os:linux && arch:x64"]\n\n[[channels]]')),
+    ).toContainEqual(expect.stringContaining("flat atomic tag"));
+    expect(
+      problemsOf(VALID.replace("[[channels]]", 'tags = ["internal", "internal"]\n\n[[channels]]')),
+    ).toContainEqual(expect.stringContaining("must not repeat a tag"));
+  });
+
+  it("requires github channel URLs to be hosted on github.com or raw.githubusercontent.com", () => {
+    expect(
+      problemsOf(
+        `${VALID}\n[[channels]]\nkind = "github"\nurl = "https://example.com/fake-release.tgz"\n`,
+      ),
+    ).toContainEqual(expect.stringContaining("hosted on github.com"));
+  });
+});

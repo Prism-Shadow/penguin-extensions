@@ -69,3 +69,21 @@ export const LICENSES = [
   "Unlicense",
   "CC0-1.0",
 ] as const;
+
+/** Discovery tags are flat atomic labels ("internal" or `ns:value`), never boolean expressions (PRFC-0027). */
+export const MAX_TAGS = 16;
+export const MAX_TAG_LENGTH = 64;
+export const MARKET_SYSTEM_TAGS: ReadonlySet<string> = new Set(["internal"]);
+const TAG_NS = /^[a-z][a-z0-9-]{0,31}$/;
+const TAG_VALUE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const TAG_RESERVED = new Set(["and", "or", "not", "true", "false"]);
+
+export function isValidMarketTag(tag: string): boolean {
+  if (tag.length > MAX_TAG_LENGTH) return false;
+  if (MARKET_SYSTEM_TAGS.has(tag)) return true;
+  const sep = tag.indexOf(":");
+  if (sep <= 0 || tag.indexOf(":", sep + 1) !== -1) return false;
+  const ns = tag.slice(0, sep);
+  const value = tag.slice(sep + 1);
+  return TAG_NS.test(ns) && !TAG_RESERVED.has(ns) && TAG_VALUE.test(value);
+}

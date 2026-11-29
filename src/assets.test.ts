@@ -1,23 +1,18 @@
 /**
- * The asset cache the published tree carries: each listed entry's `icon.svg` and
- * `README.md`, read out of the one tarball the entry's manifest pins and served from this
- * site.
- *
- * - A tarball whose bytes are not what the manifest's `integrity` names is refused, and
- *   the refusal names the entry: the cache must hold the package's own files, not
- *   whatever answered the URL.
- * - The files come from the package root (`package/icon.svg`, `package/README.md`); a
- *   package that ships neither yields neither.
- * - The cache is content-addressed by name and version: a second call for an entry whose
- *   files are already cached fetches nothing.
- * - The tarball comes from the first channel that names an address; an entry with only the
- *   npm channel is fetched from the registry's address of its name and version.
+ * The asset cache the published tree carries: each listed entry's `icon.svg`, `README.md`,
+ * and `ifaces.json`, read out of the tarball the entry's manifest pins and served with
+ * per-asset `sha512` integrity hashes.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { filesUnder, packArchive, type Manifest } from "@prismshadow/penguin-plugin-index";
+import {
+  entryKey,
+  filesUnder,
+  packArchive,
+  type Manifest,
+} from "@prismshadow/penguin-plugin-index";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PAGES_BASE_URL, collectAssets } from "./assets.js";
 
@@ -34,7 +29,6 @@ const MANIFEST: Manifest = {
   channels: [],
 };
 
-/** A tarball shaped like `npm pack`'s: everything under `package/`, gzipped. */
 async function tarballOf(files: Record<string, string>): Promise<Buffer> {
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "penguin-assets-test-"));
   for (const [rel, content] of Object.entries(files)) {
@@ -47,7 +41,6 @@ async function tarballOf(files: Record<string, string>): Promise<Buffer> {
   return bytes;
 }
 
-/** A fetch that answers every call with one body, and counts them. */
 function serving(body: Buffer): { fetch: typeof fetch; calls: { url: string }[] } {
   const calls: { url: string }[] = [];
   const impl = async (input: string | URL | Request): Promise<Response> => {
@@ -57,7 +50,7 @@ function serving(body: Buffer): { fetch: typeof fetch; calls: { url: string }[] 
   return { fetch: impl as typeof fetch, calls };
 }
 
-const sha512 = (bytes: Uint8Array) =>
+const sha512 = (bytes: Uint8Array | string) =>
   `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 
 describe("collectAssets", () => {
@@ -70,33 +63,43 @@ describe("collectAssets", () => {
     fs.rmSync(cache, { recursive: true, force: true });
   });
 
-  it("extracts the package's icon and readme and answers the URLs this site serves them at", async () => {
+  it("extracts icon, readme, and ifaces.json with sha512 integrities keyed by tarball integrity", async () => {
+    const iconSvg = "<svg></svg>";
+    const readmeMd = "# Widgets";
+    const ifacesJson = '{"ifaces":{},"types":{},"modules":{}}\n';
     const bytes = await tarballOf({
-      "icon.svg": "<svg></svg>",
-      "README.md": "# Widgets",
+      "icon.svg": iconSvg,
+      "README.md": readmeMd,
+      "ifaces.json": ifacesJson,
       "package.json": '{"name":"@acme/widgets"}',
     });
-    const manifest = { ...MANIFEST, integrity: sha512(bytes) };
+    const integrity = sha512(bytes);
+    const key = entryKey(integrity)!;
+    const manifest = { ...MANIFEST, integrity };
     const { fetch, calls } = serving(bytes);
     const assets = await collectAssets(manifest, cache, { fetchImpl: fetch });
+    const base = `${PAGES_BASE_URL}/assets/@acme/widgets/1.2.3/${key}`;
     expect(assets).toEqual({
-      icon: `${PAGES_BASE_URL}/assets/@acme/widgets/1.2.3/icon.svg`,
-      readme: `${PAGES_BASE_URL}/assets/@acme/widgets/1.2.3/README.md`,
+      icon: `${base}/icon.svg`,
+      iconIntegrity: sha512(iconSvg),
+      readme: `${base}/README.md`,
+      readmeIntegrity: sha512(readmeMd),
+      ifaces: `${base}/ifaces.json`,
+      ifacesIntegrity: sha512(ifacesJson),
     });
     expect(calls).toHaveLength(1);
-    expect(fs.readFileSync(path.join(cache, "@acme/widgets/1.2.3/icon.svg"), "utf8")).toBe(
-      "<svg></svg>",
-    );
-    expect(fs.readFileSync(path.join(cache, "@acme/widgets/1.2.3/README.md"), "utf8")).toBe(
-      "# Widgets",
-    );
+    expect(
+      fs.readFileSync(path.join(cache, "@acme/widgets/1.2.3", key, "ifaces.json"), "utf8"),
+    ).toBe(ifacesJson);
   });
 
-  it("answers neither URL when the package ships neither file", async () => {
+  it("caches packages that ship no icon, readme, or ifaces without re-downloading", async () => {
     const bytes = await tarballOf({ "package.json": '{"name":"@acme/widgets"}' });
     const manifest = { ...MANIFEST, integrity: sha512(bytes) };
-    const { fetch } = serving(bytes);
+    const { fetch, calls } = serving(bytes);
     expect(await collectAssets(manifest, cache, { fetchImpl: fetch })).toEqual({});
+    expect(await collectAssets(manifest, cache, { fetchImpl: fetch })).toEqual({});
+    expect(calls).toHaveLength(1);
   });
 
   it("refuses a tarball the manifest does not pin, naming the entry", async () => {
@@ -128,16 +131,15 @@ describe("collectAssets", () => {
     ]);
   });
 
-  it("copies from the cache instead of fetching again for an entry it already has", async () => {
-    const bytes = await tarballOf({ "README.md": "# Widgets" });
-    const manifest = { ...MANIFEST, integrity: sha512(bytes) };
-    const { fetch, calls } = serving(bytes);
-    await collectAssets(manifest, cache, { fetchImpl: fetch });
-    expect(calls).toHaveLength(1);
-    const again = await collectAssets(manifest, cache, { fetchImpl: fetch });
-    expect(again).toEqual({
-      readme: `${PAGES_BASE_URL}/assets/@acme/widgets/1.2.3/README.md`,
-    });
-    expect(calls).toHaveLength(1);
+  it("uses separate cache directories when two entries share name and version with different integrities", async () => {
+    const bytesA = await tarballOf({ "README.md": "# A" });
+    const bytesB = await tarballOf({ "README.md": "# B" });
+    const mA = { ...MANIFEST, integrity: sha512(bytesA) };
+    const mB = { ...MANIFEST, integrity: sha512(bytesB) };
+    const resA = await collectAssets(mA, cache, { fetchImpl: serving(bytesA).fetch });
+    const resB = await collectAssets(mB, cache, { fetchImpl: serving(bytesB).fetch });
+    expect(resA.readme).not.toBe(resB.readme);
+    expect(resA.readmeIntegrity).toBe(sha512("# A"));
+    expect(resB.readmeIntegrity).toBe(sha512("# B"));
   });
 });
