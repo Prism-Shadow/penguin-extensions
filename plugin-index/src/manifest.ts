@@ -35,6 +35,9 @@ import {
   MAX_DESCRIPTION_LENGTH,
   MAX_KEYWORDS,
   MAX_KEYWORD_LENGTH,
+  MAX_TAGS,
+  MAX_TAG_LENGTH,
+  MARKET_TAG,
 } from "./vocabulary.js";
 
 /** The directory of the index repository that holds the entries. */
@@ -61,6 +64,8 @@ export interface Manifest {
   /** The card description in Chinese, beside `description`. */
   description_zh?: string;
   keywords?: string[];
+  /** Atomic discovery tags (e.g. "internal", "target:linux-x64-gnu"). Never FeatureExpr. */
+  tags?: string[];
   categories: string[];
   /** GitHub handles allowed to change this entry and to add entries under its name. */
   owners: string[];
@@ -101,6 +106,7 @@ const KNOWN_KEYS = new Set([
   "title_zh",
   "description_zh",
   "keywords",
+  "tags",
   "categories",
   "owners",
   "yanked",
@@ -126,6 +132,19 @@ export class ManifestError extends Error {
 /** `@scope/widgets`, `1.2.3` ⇒ `packages/@scope/wi/dg/widgets/1.2.3/manifest.toml`. */
 export function manifestPathFor(name: string, version: string): string {
   return `${PACKAGES_DIR}/${keylessEntryDir(name, version)}/${MANIFEST_FILE}`;
+}
+
+function isAllowedChannelUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  if (url.startsWith("https://")) return true;
+  if (process.env.ALLOW_LOOPBACK_HTTP === "1") {
+    return (
+      url.startsWith("http://127.0.0.1:") ||
+      url.startsWith("http://localhost:") ||
+      url.startsWith("http://[::1]:")
+    );
+  }
+  return false;
 }
 
 function asStringArray(value: unknown): string[] | null {
@@ -273,6 +292,27 @@ export function parseManifest(source: string, file: string): Manifest {
     }
   }
 
+  let tags: string[] | undefined;
+  if (raw.tags !== undefined) {
+    const list = asStringArray(raw.tags);
+    if (list === null) {
+      problems.push(`"tags" must be an array of strings`);
+    } else {
+      if (list.length > MAX_TAGS) problems.push(`at most ${MAX_TAGS} tags`);
+      if (new Set(list).size !== list.length) {
+        problems.push(`"tags" must not repeat a tag`);
+      }
+      for (const tag of list) {
+        if (!MARKET_TAG.test(tag) || tag.length > MAX_TAG_LENGTH) {
+          problems.push(
+            `tag "${tag}" must be an atomic lowercase tag (or namespace:value), never a boolean expression`,
+          );
+        }
+      }
+      tags = list;
+    }
+  }
+
   const categories = asStringArray(raw.categories);
   if (categories === null || categories.length === 0) {
     problems.push(`"categories" is required and must list at least one category`);
@@ -364,14 +404,14 @@ export function parseManifest(source: string, file: string): Manifest {
         const urlOk =
           isNpm === true
             ? url === undefined
-            : typeof url === "string" && url.startsWith("https://");
+            : isAllowedChannelUrl(url);
         if (isNpm) {
           if (url !== undefined) {
             problems.push(
               `channels[${i}].url must be omitted for the "npm" channel: the index build publishes the registry's tarball address of this name and version`,
             );
           }
-        } else if (typeof url !== "string" || !url.startsWith("https://")) {
+        } else if (!isAllowedChannelUrl(url)) {
           problems.push(`channels[${i}].url must be an https URL`);
         } else if (seenUrls.has(url)) {
           problems.push(`channels[${i}].url repeats an earlier channel's URL`);
@@ -426,6 +466,7 @@ export function parseManifest(source: string, file: string): Manifest {
     ...(typeof raw.title_zh === "string" ? { title_zh: raw.title_zh } : {}),
     ...(typeof raw.description_zh === "string" ? { description_zh: raw.description_zh } : {}),
     ...(keywords !== undefined ? { keywords } : {}),
+    ...(tags !== undefined ? { tags } : {}),
     categories: categories as string[],
     owners: owners as string[],
     ...(yanked !== undefined ? { yanked } : {}),

@@ -39,7 +39,12 @@ interface IndexEntry {
   title?: string;
   titleZh?: string;
   descriptionZh?: string;
+  icon?: string;
+  readme?: string;
+  ifaces?: string;
+  ifacesIntegrity?: string;
   keywords?: string[];
+  tags?: string[];
   categories?: string[];
   integrity: string;
   /**
@@ -62,7 +67,9 @@ const entries: IndexEntry[] = [];
 const problems: string[] = [];
 let yanked = 0;
 
+const filter = process.env.INDEX_FILTER;
 for (const file of listManifestFiles(root)) {
+  if (filter && !file.includes(filter)) continue;
   let manifest;
   try {
     manifest = parseManifest(fs.readFileSync(file, "utf8"), file);
@@ -107,6 +114,7 @@ for (const file of listManifestFiles(root)) {
     ...(manifest.description_zh !== undefined ? { descriptionZh: manifest.description_zh } : {}),
     ...assets,
     ...(manifest.keywords !== undefined ? { keywords: manifest.keywords } : {}),
+    ...(manifest.tags !== undefined ? { tags: manifest.tags } : {}),
     categories: manifest.categories,
     integrity: manifest.integrity,
     channels: publishedChannels(manifest),

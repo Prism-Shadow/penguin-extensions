@@ -1,0 +1,17 @@
+name = "@penguinharness/agent-state-gix"
+version = "0.1.0"
+description = "Rust gitoxide-powered agent state repository facade. Resolves host-matched native backing package via TargetFeature."
+authors = ["Prism-Shadow <https://github.com/Prism-Shadow>"]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness"
+title = "Agent State (gitoxide)"
+title_zh = "Agent 状态引擎 (gitoxide)"
+description_zh = "基于 Rust gitoxide 的高性能版本状态插件门面，按 TargetFeature 静态解析宿主平台原生二进制包。"
+keywords = ["agent-state", "git", "gitoxide", "native"]
+categories = ["software-development"]
+owners = ["Myriad-Dreamin"]
+integrity = "sha512-ajqWxqHjaiVauAULycMh/xqJd+gNYD7nKyx99h3iVpc4cff+1Yy3Gs59hPTaGtoQmmKGIZtiTX5iKZ+V/DDBnQ=="
+
+[[channels]]
+kind = "github"
+url = "http://127.0.0.1:18939/tarballs/penguinharness-agent-state-gix-0.1.0.tgz"

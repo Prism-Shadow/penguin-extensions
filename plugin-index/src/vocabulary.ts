@@ -69,3 +69,8 @@ export const LICENSES = [
   "Unlicense",
   "CC0-1.0",
 ] as const;
+
+/** Discovery tags are flat atomic labels (optional `namespace:value`), never boolean expressions. */
+export const MAX_TAGS = 16;
+export const MAX_TAG_LENGTH = 64;
+export const MARKET_TAG = /^[a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?$/;

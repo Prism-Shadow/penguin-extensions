@@ -1,0 +1,15 @@
+name = "@penguinharness/agent-state-gix-darwin-arm64"
+version = "0.1.0"
+description = "Prebuilt darwin-arm64 native gitoxide addon backing package for @penguinharness/agent-state-gix."
+authors = ["Prism-Shadow <https://github.com/Prism-Shadow>"]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness"
+keywords = ["agent-state", "gitoxide", "native", "darwin"]
+tags = ["internal", "target:darwin-arm64"]
+categories = ["software-development"]
+owners = ["Myriad-Dreamin"]
+integrity = "sha512-cqu+1HcCyOkbx1oQ5pN+84t3IbxmcljJqV84/OoqJm2BFGPkkdPT+RVc5bQvkn5DsNYGT2iMPOByHnrR66wvvw=="
+
+[[channels]]
+kind = "github"
+url = "http://127.0.0.1:18939/tarballs/penguinharness-agent-state-gix-darwin-arm64-0.1.0.tgz"

@@ -1,0 +1,15 @@
+name = "@penguinharness/agent-state-gix-linux-x64-gnu"
+version = "0.1.0"
+description = "Prebuilt linux-x64-gnu native gitoxide addon backing package for @penguinharness/agent-state-gix."
+authors = ["Prism-Shadow <https://github.com/Prism-Shadow>"]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness"
+keywords = ["agent-state", "gitoxide", "native", "linux"]
+tags = ["internal", "target:linux-x64-gnu"]
+categories = ["software-development"]
+owners = ["Myriad-Dreamin"]
+integrity = "sha512-hz+Fj59QPmbXN8zg0w2qBhMIqCcGvlLSk+Bii2S8ybvBSCr11+ZBuB96+kUn/DeAeDw5ZxI1dtkQk4DgzB55qA=="
+
+[[channels]]
+kind = "github"
+url = "http://127.0.0.1:18939/tarballs/penguinharness-agent-state-gix-linux-x64-gnu-0.1.0.tgz"
