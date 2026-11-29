@@ -79,8 +79,8 @@ jobs:
         env:
           HARNESS_MAIN_READER: .harness-main/packages/core/src/plugin/index-document.ts
 
-  server:
-    name: Test Go blob server
+  registry:
+    name: Test Go registry server
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -88,11 +88,9 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
-          cache: false
+          go-version-file: go.mod
 
-      - name: Vet and test Go server
-        working-directory: server
+      - name: Vet and test Go registry server
         run: |
           go vet ./...
           go test -race ./...

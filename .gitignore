@@ -22,4 +22,4 @@ scratch/
 plugin-index/LICENSE
 
 # Compiled Go server binaries
-server/bin/
+bin/
