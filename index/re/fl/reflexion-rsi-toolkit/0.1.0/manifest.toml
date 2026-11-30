@@ -1,0 +1,18 @@
+name = "reflexion-rsi-toolkit"
+version = "0.1.0"
+description = "The Reflexion RSI Toolkit: Reflexion (Shinn et al., 2023) run the way the paper does — after every measured trial a Reflector distills the score matrix and the failed cases' statements into one written reflection in the Target's episodic buffer, the Target reads that buffer before its next trial, and the best-scoring trial is kept."
+authors = ["OriEra World Engine <@leslie520-bye>"]
+license = "Apache-2.0"
+repository = "https://github.com/OriEra-engine/oriera-rsi-toolkits"
+homepage = "https://github.com/OriEra-engine/oriera-rsi-toolkits/tree/main/packages/reflexion-rsi-toolkit#readme"
+title = "Reflexion RSI Toolkit"
+title_zh = "Reflexion 自进化工具包"
+description_zh = "Reflexion RSI 工具包：按论文《Reflexion》（Shinn 等，2023，https://arxiv.org/abs/2303.11366）的流程运行——每次测量后由 Reflector 把分数矩阵与失败用例的公开题面提炼成一条书面反思，存入 Target 的情景缓存并在下一轮试验前读取，保留得分最高的试验。自成一体：自行创建 Target 的反思槽、自行评测每个单元、写入评估中心的记分板。"
+keywords = ["penguin-plugin", "penguinharness", "rsi", "skills"]
+categories = ["rsi"]
+owners = ["leslie520-bye"]
+integrity = "sha512-e5HpohWD0RQseZ1GvRv2oDMjosiNhPaMvtoEdSq0leyjtjJiE7Af1mzXa2z6DCTBrSymuezcvBUG/yuICFk/ew=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/OriEra-engine/oriera-rsi-toolkits/releases/download/v0.1.0/reflexion-rsi-toolkit-0.1.0.tgz"
