@@ -255,11 +255,18 @@ func prioritizeChannels(channels []Channel) []Channel {
 	return out
 }
 
+// HotBlobPath returns the 2-level hex-sharded on-disk path (<blobsDir>/<b0>/<b1>/<key>.tgz)
+// derived from the first two raw bytes of the SHA-512 digest so no single directory accumulates
+// excessive entries (256x256 = 65,536 uniform case-insensitive shards).
 func HotBlobPath(blobsDir, key string) (string, error) {
 	if !blobKeyRe.MatchString(key) {
 		return "", fmt.Errorf("invalid blob key %q", key)
 	}
-	return filepath.Join(blobsDir, key+".tgz"), nil
+	prefix, err := base64.RawURLEncoding.DecodeString(key[:4])
+	if err != nil || len(prefix) < 2 {
+		return "", fmt.Errorf("invalid blob key %q", key)
+	}
+	return filepath.Join(blobsDir, hex.EncodeToString(prefix[:1]), hex.EncodeToString(prefix[1:2]), key+".tgz"), nil
 }
 
 // LoadFromDB loads a persisted source-scoped index snapshot from SQLite with maxBytes and maxEntries enforced.

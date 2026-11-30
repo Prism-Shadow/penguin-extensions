@@ -177,6 +177,8 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 
 	pA, _ := HotBlobPath(cfg.BlobsDir, keyA)
 	pB, _ := HotBlobPath(cfg.BlobsDir, keyB)
+	_ = os.MkdirAll(filepath.Dir(pA), 0o755)
+	_ = os.MkdirAll(filepath.Dir(pB), 0o755)
 	_ = os.WriteFile(pA, payloadA, 0o644)
 	_ = os.WriteFile(pB, payloadB, 0o644)
 	// Give B an OLDER mtime than A to test mutable URL alias If-Modified-Since revalidation!
@@ -492,8 +494,20 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 	close(releaseWarm)
 	wg.Wait()
 
-	if _, err := os.Stat(filepath.Join(cfg.BlobsDir, key+".tgz")); err != nil {
-		t.Fatalf("expected warmed blob on disk: %v", err)
+	hotPath, err := HotBlobPath(cfg.BlobsDir, key)
+	if err != nil {
+		t.Fatalf("HotBlobPath: %v", err)
+	}
+	relHot, err := filepath.Rel(cfg.BlobsDir, hotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(filepath.ToSlash(relHot), "/")
+	if len(parts) != 3 || len(parts[0]) != 2 || len(parts[1]) != 2 || parts[2] != key+".tgz" {
+		t.Fatalf("expected 2-level hex sharded HotBlobPath (<xx>/<yy>/<key>.tgz), got %q", relHot)
+	}
+	if _, err := os.Stat(hotPath); err != nil {
+		t.Fatalf("expected warmed blob on disk at %s: %v", hotPath, err)
 	}
 
 	// Source-bound SQLite isolation: same IndexSourceURL restores snapshot; different URL misses.
@@ -508,7 +522,13 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 
 	// GC grace-period marks persist in SQLite (no ad-hoc gc-marked.json file).
 	_, orphanKey := makeBlobFixture([]byte("orphan-blob"))
-	orphanPath := filepath.Join(cfg.BlobsDir, orphanKey+".tgz")
+	orphanPath, err := HotBlobPath(cfg.BlobsDir, orphanKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(orphanPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(orphanPath, []byte("orphan-blob"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -533,6 +553,11 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 	}
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan blob deleted from disk")
+	}
+	if filepath.Dir(orphanPath) != filepath.Dir(hotPath) {
+		if _, err := os.Stat(filepath.Dir(orphanPath)); !os.IsNotExist(err) {
+			t.Fatalf("expected empty orphan shard dir pruned")
+		}
 	}
 	marksAfter, err := stateDB.LoadGCMarks(context.Background())
 	if err != nil || len(marksAfter) != 0 {

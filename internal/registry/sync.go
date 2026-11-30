@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -275,6 +276,11 @@ func (s *IndexSyncer) downloadHotBlob(ctx context.Context, target hotTarget, use
 			lastErr = errors.New("sha512 mismatch")
 			continue
 		}
+		if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return 0, dlFail, err
+		}
 		if err := commitStagedFile(f, tmpPath, finalPath, 0o644); err != nil {
 			return 0, dlFail, err
 		}
@@ -300,48 +306,69 @@ func (s *IndexSyncer) gcAndEnforceBudget(ctx context.Context, desiredRank map[st
 	}
 	nextMarked := map[string]time.Time{}
 
-	des, err := os.ReadDir(s.cfg.BlobsDir)
-	if err != nil {
-		return 0, existing, 0, nil
-	}
-	for _, de := range des {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".tgz") {
-			continue
+	existingPaths := map[string]string{}
+	_ = filepath.WalkDir(s.cfg.BlobsDir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
 		}
-		key := strings.TrimSuffix(de.Name(), ".tgz")
-		info, ierr := de.Info()
+		if d.IsDir() {
+			if path != s.cfg.BlobsDir && d.Name() == ".tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		key, ok := strings.CutSuffix(d.Name(), ".tgz")
+		if !ok {
+			return nil
+		}
+		info, ierr := d.Info()
 		if ierr != nil || !info.Mode().IsRegular() {
-			continue
+			return nil
+		}
+		// Remove any misplaced/legacy unsharded .tgz that does not match the canonical sharded path.
+		expectedPath, perr := HotBlobPath(s.cfg.BlobsDir, key)
+		if perr != nil || filepath.Clean(path) != expectedPath {
+			if rmErr := os.Remove(path); rmErr == nil || os.IsNotExist(rmErr) {
+				pruneEmptyShardDirs(s.cfg.BlobsDir, filepath.Dir(path))
+				deleted++
+			}
+			return nil
 		}
 		if _, wanted := desiredRank[key]; wanted {
 			existing[key] = info.Size()
+			existingPaths[key] = path
 			usedBytes += info.Size()
-			continue
+			return nil
 		}
-		since, ok := marked[key]
-		if !ok {
+		since, seen := marked[key]
+		if !seen {
 			since = now
 		}
 		if now.Sub(since) >= s.cfg.GCGracePeriod.Std() {
-			rmErr := os.Remove(filepath.Join(s.cfg.BlobsDir, de.Name()))
+			rmErr := os.Remove(path)
 			if rmErr == nil || os.IsNotExist(rmErr) {
+				pruneEmptyShardDirs(s.cfg.BlobsDir, filepath.Dir(path))
 				deleted++
 			} else {
 				// Keep failed deletions counted in budget & marked for retry.
 				nextMarked[key] = since
 				existing[key] = info.Size()
+				existingPaths[key] = path
 				usedBytes += info.Size()
 			}
 		} else {
 			nextMarked[key] = since
 			existing[key] = info.Size()
+			existingPaths[key] = path
 			usedBytes += info.Size()
 		}
-	}
+		return nil
+	})
 
 	if s.cfg.HotDiskBudgetBytes > 0 && usedBytes > s.cfg.HotDiskBudgetBytes {
 		type victim struct {
 			key  string
+			path string
 			rank int
 			size int64
 		}
@@ -351,15 +378,16 @@ func (s *IndexSyncer) gcAndEnforceBudget(ctx context.Context, desiredRank map[st
 			if !ok {
 				rank = 1 << 30
 			}
-			victims = append(victims, victim{k, rank, sz})
+			victims = append(victims, victim{k, existingPaths[k], rank, sz})
 		}
 		sort.Slice(victims, func(i, j int) bool { return victims[i].rank > victims[j].rank })
 		for _, v := range victims {
 			if usedBytes <= s.cfg.HotDiskBudgetBytes {
 				break
 			}
-			rmErr := os.Remove(filepath.Join(s.cfg.BlobsDir, v.key+".tgz"))
+			rmErr := os.Remove(v.path)
 			if rmErr == nil || os.IsNotExist(rmErr) {
+				pruneEmptyShardDirs(s.cfg.BlobsDir, filepath.Dir(v.path))
 				delete(existing, v.key)
 				delete(nextMarked, v.key)
 				usedBytes -= v.size
@@ -446,5 +474,14 @@ func syncDir(dir string) {
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
+	}
+}
+
+func pruneEmptyShardDirs(blobsDir, dir string) {
+	root := filepath.Clean(blobsDir)
+	for cur := filepath.Clean(dir); cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)); cur = filepath.Dir(cur) {
+		if os.Remove(cur) != nil {
+			break
+		}
 	}
 }
