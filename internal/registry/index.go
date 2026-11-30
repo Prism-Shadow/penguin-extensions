@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,14 +34,69 @@ type Channel struct {
 }
 
 type Entry struct {
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	Description string    `json:"description"`
-	Authors     []string  `json:"authors"`
-	License     string    `json:"license"`
-	Integrity   string    `json:"integrity"`
-	Channels    []Channel `json:"channels"`
-	UpdatedAt   int64     `json:"updatedAt,omitempty"`
+	Name          string    `json:"name"`
+	Version       string    `json:"version"`
+	Title         string    `json:"title,omitempty"`
+	TitleZh       string    `json:"titleZh,omitempty"`
+	Description   string    `json:"description"`
+	DescriptionZh string    `json:"descriptionZh,omitempty"`
+	Authors       []string  `json:"authors"`
+	License       string    `json:"license"`
+	Repository    string    `json:"repository,omitempty"`
+	Homepage      string    `json:"homepage,omitempty"`
+	Readme        string    `json:"readme,omitempty"`
+	Icon          string    `json:"icon,omitempty"`
+	Keywords      []string  `json:"keywords,omitempty"`
+	Categories    []string  `json:"categories,omitempty"`
+	Integrity     string    `json:"integrity"`
+	Channels      []Channel `json:"channels"`
+	UpdatedAt     int64     `json:"updatedAt,omitempty"`
+}
+
+// StaticDoc holds a pre-serialized JSON document and its strong ETag for /index/v1 and /index/v2 endpoints.
+type StaticDoc struct {
+	Raw  []byte
+	ETag string
+}
+
+type V2CatalogEntry struct {
+	Name       string   `json:"name"`
+	Latest     string   `json:"latest"`
+	Title      string   `json:"title,omitempty"`
+	TitleZh    string   `json:"titleZh,omitempty"`
+	Summary    string   `json:"summary"`
+	Categories []string `json:"categories,omitempty"`
+	UpdatedAt  int64    `json:"updatedAt,omitempty"`
+}
+
+type V2PkgVersion struct {
+	Version   string    `json:"version"`
+	Integrity string    `json:"integrity"`
+	Channels  []Channel `json:"channels"`
+	UpdatedAt int64     `json:"updatedAt,omitempty"`
+}
+
+type V2PkgManifest struct {
+	Name     string         `json:"name"`
+	License  string         `json:"license"`
+	Latest   string         `json:"latest"`
+	Versions []V2PkgVersion `json:"versions"`
+}
+
+type V2PkgMeta struct {
+	Name          string   `json:"name"`
+	Title         string   `json:"title,omitempty"`
+	TitleZh       string   `json:"titleZh,omitempty"`
+	Description   string   `json:"description"`
+	DescriptionZh string   `json:"descriptionZh,omitempty"`
+	Icon          string   `json:"icon,omitempty"`
+	Homepage      string   `json:"homepage,omitempty"`
+	Repository    string   `json:"repository,omitempty"`
+	Readme        string   `json:"readme,omitempty"`
+	Authors       []string `json:"authors"`
+	License       string   `json:"license"`
+	Keywords      []string `json:"keywords,omitempty"`
+	Categories    []string `json:"categories,omitempty"`
 }
 
 type AllowedBlob struct {
@@ -60,6 +116,9 @@ type Snapshot struct {
 	Entries   []Entry
 	ByURL     map[string]AllowedBlob
 	ByKey     map[string]AllowedBlob
+	V2Catalog StaticDoc
+	V2Pkg     map[string]StaticDoc
+	V2Meta    map[string]StaticDoc
 	UpdatedAt time.Time
 }
 
@@ -111,13 +170,16 @@ func BuildSnapshot(raw []byte, allowLoopback bool) (*Snapshot, error) {
 	}
 
 	rawCopy := bytes.Clone(raw)
-	sum := sha256.Sum256(rawCopy)
+	v2Catalog, v2Pkg, v2Meta := buildV2Docs(entries)
 	return &Snapshot{
 		RawJSON:   rawCopy,
-		ETag:      `"` + hex.EncodeToString(sum[:16]) + `"`,
+		ETag:      etagForBytes(rawCopy),
 		Entries:   entries,
 		ByURL:     byURL,
 		ByKey:     byKey,
+		V2Catalog: v2Catalog,
+		V2Pkg:     v2Pkg,
+		V2Meta:    v2Meta,
 		UpdatedAt: time.Now().UTC(),
 	}, nil
 }
@@ -242,4 +304,97 @@ func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, a
 	snap.UpdatedAt = updatedAt
 	s.Set(snap)
 	return snap, nil
+}
+
+func etagForBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func makeStaticDoc(v any) StaticDoc {
+	b, err := jsonv2.Marshal(v)
+	if err != nil {
+		return StaticDoc{}
+	}
+	return StaticDoc{Raw: b, ETag: etagForBytes(b)}
+}
+
+func summarizeDescription(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	runes := []rune(s)
+	if len(runes) > 200 {
+		return strings.TrimSpace(string(runes[:199])) + "…"
+	}
+	return s
+}
+
+func buildV2Docs(entries []Entry) (StaticDoc, map[string]StaticDoc, map[string]StaticDoc) {
+	byPkg := make(map[string][]Entry)
+	for _, e := range entries {
+		byPkg[e.Name] = append(byPkg[e.Name], e)
+	}
+	names := make([]string, 0, len(byPkg))
+	for name := range byPkg {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	catalog := make([]V2CatalogEntry, 0, len(names))
+	pkgDocs := make(map[string]StaticDoc, len(names))
+	metaDocs := make(map[string]StaticDoc, len(names))
+
+	for _, name := range names {
+		list := byPkg[name]
+		sort.Slice(list, func(i, j int) bool {
+			if cmp := CompareSemver(list[i].Version, list[j].Version); cmp != 0 {
+				return cmp > 0
+			}
+			return list[i].Integrity < list[j].Integrity
+		})
+		latest := list[0]
+		catalog = append(catalog, V2CatalogEntry{
+			Name:       name,
+			Latest:     latest.Version,
+			Title:      latest.Title,
+			TitleZh:    latest.TitleZh,
+			Summary:    summarizeDescription(latest.Description),
+			Categories: latest.Categories,
+			UpdatedAt:  latest.UpdatedAt,
+		})
+
+		versions := make([]V2PkgVersion, 0, len(list))
+		for _, e := range list {
+			versions = append(versions, V2PkgVersion{
+				Version:   e.Version,
+				Integrity: e.Integrity,
+				Channels:  e.Channels,
+				UpdatedAt: e.UpdatedAt,
+			})
+		}
+		pkgDocs[name] = makeStaticDoc(V2PkgManifest{
+			Name:     name,
+			License:  latest.License,
+			Latest:   latest.Version,
+			Versions: versions,
+		})
+		metaDocs[name] = makeStaticDoc(V2PkgMeta{
+			Name:          name,
+			Title:         latest.Title,
+			TitleZh:       latest.TitleZh,
+			Description:   latest.Description,
+			DescriptionZh: latest.DescriptionZh,
+			Icon:          latest.Icon,
+			Homepage:      latest.Homepage,
+			Repository:    latest.Repository,
+			Readme:        latest.Readme,
+			Authors:       latest.Authors,
+			License:       latest.License,
+			Keywords:      latest.Keywords,
+			Categories:    latest.Categories,
+		})
+	}
+	return makeStaticDoc(catalog), pkgDocs, metaDocs
 }

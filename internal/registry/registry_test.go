@@ -296,6 +296,55 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 		t.Fatalf("index GET under saturated hot pool status=%d want 200", respIdx.StatusCode)
 	}
 
+	// v1 canonical endpoint + v2 sparse catalog / pkg (install-only) / meta (display) endpoints.
+	respV1, err := http.Get(ts.URL + "/index/v1/index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respV1.Body.Close()
+	if respV1.StatusCode != http.StatusOK {
+		t.Fatalf("/index/v1/index.json status=%d want 200", respV1.StatusCode)
+	}
+
+	respCat, err := http.Get(ts.URL + "/index/v2/catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catBody, _ := io.ReadAll(respCat.Body)
+	respCat.Body.Close()
+	if respCat.StatusCode != http.StatusOK || !bytes.Contains(catBody, []byte(`"latest":"1.0.0"`)) {
+		t.Fatalf("/index/v2/catalog.json invalid: status=%d body=%s", respCat.StatusCode, string(catBody))
+	}
+
+	respPkg, err := http.Get(ts.URL + "/index/v2/pkg/pkg.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgBody, _ := io.ReadAll(respPkg.Body)
+	respPkg.Body.Close()
+	if respPkg.StatusCode != http.StatusOK || !bytes.Contains(pkgBody, []byte(`"versions"`)) || bytes.Contains(pkgBody, []byte(`"description"`)) {
+		t.Fatalf("/index/v2/pkg/pkg.json must be install-only: status=%d body=%s", respPkg.StatusCode, string(pkgBody))
+	}
+
+	respMeta, err := http.Get(ts.URL + "/index/v2/meta/pkg.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBody, _ := io.ReadAll(respMeta.Body)
+	respMeta.Body.Close()
+	if respMeta.StatusCode != http.StatusOK || !bytes.Contains(metaBody, []byte(`"description":"d"`)) {
+		t.Fatalf("/index/v2/meta/pkg.json invalid: status=%d body=%s", respMeta.StatusCode, string(metaBody))
+	}
+
+	respMissing, err := http.Get(ts.URL + "/index/v2/pkg/no-such-pkg.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respMissing.Body.Close()
+	if respMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing v2 pkg status=%d want 404", respMissing.StatusCode)
+	}
+
 	respCold, err := http.Get(ts.URL + "/blob/" + keyCold + ".tgz")
 	if err != nil {
 		t.Fatal(err)
