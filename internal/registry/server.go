@@ -34,11 +34,12 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 // UpstreamClient enforces HTTPS-only public-IP outbound fetches with bounded concurrent dials,
 // one hard deadline across DNS+connect attempts, manual redirects, and no auto-decompression.
 type UpstreamClient struct {
-	http          *http.Client
-	maxRedirects  int
-	headerTimeout time.Duration
-	allowLoopback bool
-	userAgent     string
+	http               *http.Client
+	maxRedirects       int
+	headerTimeout      time.Duration
+	staleRedirectDelay time.Duration
+	allowLoopback      bool
+	userAgent          string
 }
 
 func NewUpstreamClient(cfg Config) *UpstreamClient {
@@ -70,10 +71,11 @@ func NewUpstreamClient(cfg Config) *UpstreamClient {
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		maxRedirects:  cfg.MaxRedirects,
-		headerTimeout: wait,
-		allowLoopback: cfg.AllowLoopbackUpstream,
-		userAgent:     cfg.UserAgent,
+		maxRedirects:       cfg.MaxRedirects,
+		headerTimeout:      wait,
+		staleRedirectDelay: 500 * time.Millisecond,
+		allowLoopback:      cfg.AllowLoopbackUpstream,
+		userAgent:          cfg.UserAgent,
 	}
 }
 
@@ -189,6 +191,7 @@ func (c *UpstreamClient) do(ctx context.Context, method, rawURL string, headerDe
 		headerDeadline = time.Now().Add(c.headerTimeout)
 	}
 	at := rawURL
+	retriedStaleRedirect := false
 	for hop := 0; ; hop++ {
 		remaining := time.Until(headerDeadline)
 		if remaining <= 0 {
@@ -207,6 +210,7 @@ func (c *UpstreamClient) do(ctx context.Context, method, rawURL string, headerDe
 			cancelReq()
 			return nil, nil, err
 		}
+		req.Header.Set("Accept", "*/*")
 		req.Header.Set("Accept-Encoding", "identity")
 		if c.userAgent != "" {
 			req.Header.Set("User-Agent", c.userAgent)
@@ -241,6 +245,32 @@ func (c *UpstreamClient) do(ctx context.Context, method, rawURL string, headerDe
 				return nil, nil, errors.New("refusing https to non-https redirect downgrade")
 			}
 			at = next.String()
+			continue
+		}
+
+		// GitHub's edge can serve a stale-while-revalidate 302 whose embedded short-lived
+		// release-asset JWT has already expired, causing the target to answer HTTP 618.
+		// Retry once from the original URL after a brief pause so the refreshed 302 lands.
+		if hop > 0 && resp.StatusCode == 618 && !retriedStaleRedirect {
+			cancelReq()
+			_ = resp.Body.Close()
+			retriedStaleRedirect = true
+			if delay := c.staleRedirectDelay; delay > 0 {
+				if rem := time.Until(headerDeadline); rem <= 0 {
+					return nil, nil, context.DeadlineExceeded
+				} else if delay > rem {
+					delay = rem
+				}
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return nil, nil, ctx.Err()
+				case <-t.C:
+				}
+			}
+			at = rawURL
+			hop = -1
 			continue
 		}
 		return resp, cancelReq, nil

@@ -1085,3 +1085,56 @@ func TestServer_PublicBaseURL_And_VerifiedAssets(t *testing.T) {
 		t.Fatalf("non-allowlisted asset got status=%d want 404", resp404.StatusCode)
 	}
 }
+
+func TestUpstreamClient_RetriesStaleRedirect618(t *testing.T) {
+	var redirectHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/download/nightly/index.json":
+			if redirectHits.Add(1) == 1 {
+				http.Redirect(w, r, "/asset/expired-jwt", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, "/asset/fresh-jwt", http.StatusFound)
+		case "/asset/expired-jwt":
+			w.WriteHeader(618)
+		case "/asset/fresh-jwt":
+			_, _ = w.Write([]byte("[]"))
+		case "/always-618":
+			http.Redirect(w, r, "/asset/expired-jwt", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.AllowLoopbackUpstream = true
+	uc := NewUpstreamClient(cfg)
+	uc.staleRedirectDelay = 5 * time.Millisecond
+
+	resp, cancel, err := uc.Do(context.Background(), http.MethodGet, srv.URL+"/releases/download/nightly/index.json", time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("expected retry recovery from HTTP 618, got err=%v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	cancel()
+	if resp.StatusCode != http.StatusOK || string(body) != "[]" {
+		t.Fatalf("got status=%d body=%q want 200/[]", resp.StatusCode, string(body))
+	}
+	if redirectHits.Load() != 2 {
+		t.Fatalf("redirectHits=%d want 2", redirectHits.Load())
+	}
+
+	// Persistent 618 must stop after one retry and return 618 without looping.
+	resp2, cancel2, err2 := uc.Do(context.Background(), http.MethodGet, srv.URL+"/always-618", time.Now().Add(5*time.Second))
+	if err2 != nil {
+		t.Fatalf("unexpected err=%v", err2)
+	}
+	resp2.Body.Close()
+	cancel2()
+	if resp2.StatusCode != 618 {
+		t.Fatalf("persistent 618 got status=%d want 618", resp2.StatusCode)
+	}
+}
