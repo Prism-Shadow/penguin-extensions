@@ -22,20 +22,17 @@ var (
 )
 
 type syncTelemetry struct {
-	mu                 sync.RWMutex
-	lastIndexSyncAt    time.Time
-	lastIndexSyncOK    bool
-	lastLandingSyncAt  time.Time
-	lastLandingRelease string
-	lastLandingSyncOK  bool
+	mu                sync.RWMutex
+	lastIndexSyncAt   time.Time
+	lastIndexSyncOK   bool
+	lastLandingSyncAt time.Time
+	lastLandingSyncOK bool
 }
 
 func (t *syncTelemetry) snapshot() registry.SyncStatus {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	out := registry.SyncStatus{
-		LastLandingRelease: t.lastLandingRelease,
-	}
+	var out registry.SyncStatus
 	if !t.lastIndexSyncAt.IsZero() {
 		ts := t.lastIndexSyncAt.Format(time.RFC3339)
 		ok := t.lastIndexSyncOK
@@ -120,7 +117,7 @@ func runServe(args []string) error {
 		logger.Info("no cached source-matched index snapshot on startup; waiting for initial background sync")
 	}
 
-	landSyncer := registry.NewLandingSyncer(cfg, stateDB, logger.With("worker", "landing-sync"))
+	landSyncer := registry.NewLandingSyncer(cfg, logger.With("worker", "landing-sync"))
 	srv := registry.NewServer(cfg, store, logger)
 	srv.SetStatusProvider(tel.snapshot)
 	srv.SetLandingReadiness(landSyncer.IsReady)
@@ -197,14 +194,11 @@ func runServe(args []string) error {
 		go runLoop(bgCtx, &wg, interval, func(ctx context.Context) {
 			runCtx, cancel := context.WithTimeout(ctx, cfg.SyncTimeout.Std())
 			defer cancel()
-			rep, serr := landSyncer.Run(runCtx)
+			_, serr := landSyncer.Run(runCtx)
 			now := time.Now().UTC()
 			tel.mu.Lock()
 			tel.lastLandingSyncAt = now
 			tel.lastLandingSyncOK = serr == nil
-			if rep.ReleaseID != "" {
-				tel.lastLandingRelease = rep.ReleaseID
-			}
 			tel.mu.Unlock()
 			if serr != nil {
 				logger.Warn("landing sync failed", "err", serr)

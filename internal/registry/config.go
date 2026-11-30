@@ -58,15 +58,10 @@ type Config struct {
 	GCGracePeriod      Duration `json:"gcGracePeriod"`
 	SyncTimeout        Duration `json:"syncTimeout"`
 
-	// Static landing-page sync (immutable CI .tar.gz + pinned .sha256)
-	LandingRoot             string   `json:"landingRoot,omitempty"`
-	LandingTarballURL       string   `json:"landingTarballUrl,omitempty"`
-	LandingSHA256URL        string   `json:"landingSha256Url,omitempty"`
-	LandingSyncInterval     Duration `json:"landingSyncInterval"`
-	LandingKeepReleases     int      `json:"landingKeepReleases"`
-	LandingMaxTarballBytes  int64    `json:"landingMaxTarballBytes"`
-	LandingMaxExpandedBytes int64    `json:"landingMaxExpandedBytes"`
-	LandingMaxFiles         int      `json:"landingMaxFiles"`
+	// Static landing-page sync (extract latest .tar.gz into <landingRoot>/current)
+	LandingRoot         string   `json:"landingRoot,omitempty"`
+	LandingTarballURL   string   `json:"landingTarballUrl,omitempty"`
+	LandingSyncInterval Duration `json:"landingSyncInterval"`
 
 	// HTTP routing, outbound transport & adaptive bandwidth policy
 	TrustProxyHeaders        bool     `json:"trustProxyHeaders"`
@@ -99,10 +94,6 @@ func DefaultConfig() Config {
 		GCGracePeriod:            Duration(24 * time.Hour),
 		SyncTimeout:              Duration(15 * time.Minute),
 		LandingSyncInterval:      Duration(15 * time.Minute),
-		LandingKeepReleases:      3,
-		LandingMaxTarballBytes:   128 * 1024 * 1024,
-		LandingMaxExpandedBytes:  256 * 1024 * 1024,
-		LandingMaxFiles:          10000,
 		TrustProxyHeaders:        true,
 		MaxRedirects:             10,
 		UpstreamHeaderTimeout:    Duration(15 * time.Second),
@@ -179,12 +170,6 @@ func (c Config) Validate() error {
 	}
 	if c.ContendedColdBytesPerSec < 0 {
 		return fmt.Errorf("contendedColdBytesPerSec must be non-negative")
-	}
-	if c.LandingKeepReleases < 1 {
-		return fmt.Errorf("landingKeepReleases must be >= 1")
-	}
-	if (c.LandingTarballURL == "") != (c.LandingSHA256URL == "") {
-		return fmt.Errorf("landingTarballUrl and landingSha256Url must both be set or both empty")
 	}
 	return nil
 }

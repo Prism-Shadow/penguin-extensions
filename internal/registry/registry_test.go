@@ -5,9 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
@@ -554,170 +552,73 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 	}
 }
 
-func writeRawTarEntry(w io.Writer, name string, typeflag byte, payload []byte) {
-	var blk [512]byte
-	copy(blk[0:100], name)
-	copy(blk[100:108], "0000644\x00")
-	copy(blk[108:116], "0000000\x00")
-	copy(blk[116:124], "0000000\x00")
-	copy(blk[124:136], fmt.Sprintf("%011o\x00", len(payload)))
-	copy(blk[136:148], "00000000000\x00")
-	copy(blk[148:156], "        ")
-	blk[156] = typeflag
-	copy(blk[257:263], "ustar\x00")
-	copy(blk[263:265], "00")
-	var sum int
-	for _, b := range blk {
-		sum += int(b)
-	}
-	copy(blk[148:156], fmt.Sprintf("%06o\x00 ", sum))
-	_, _ = w.Write(blk[:])
-	if len(payload) > 0 {
-		_, _ = w.Write(payload)
-		if rem := len(payload) % 512; rem != 0 {
-			var pad [512]byte
-			_, _ = w.Write(pad[:512-rem])
-		}
-	}
-}
-
-func paxRecord(k, v string) string {
-	body := " " + k + "=" + v + "\n"
-	n := len(body) + 1
-	for {
-		s := fmt.Sprintf("%d%s", n, body)
-		if len(s) == n {
-			return s
-		}
-		n = len(s)
-	}
-}
-
-func buildTarGz(t *testing.T, files map[string]string, paxSparse bool) ([]byte, string) {
+func buildTarGz(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
-	if paxSparse {
-		// Real PAX 0.1 sparse entry claiming 1 MiB logical size with 0 stored bytes (sparse bomb).
-		paxPayload := paxRecord("GNU.sparse.name", "big.bin") +
-			paxRecord("GNU.sparse.size", "1048576") +
-			paxRecord("GNU.sparse.map", "0,0")
-		writeRawTarEntry(gz, "PaxHeaders/big.bin", tar.TypeXHeader, []byte(paxPayload))
-		writeRawTarEntry(gz, "big.bin", tar.TypeReg, nil)
-		for name, content := range files {
-			writeRawTarEntry(gz, name, tar.TypeReg, []byte(content))
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
 		}
-		var eof [1024]byte
-		_, _ = gz.Write(eof[:])
-	} else {
-		tw := tar.NewWriter(gz)
-		for name, content := range files {
-			if err := tw.WriteHeader(&tar.Header{
-				Name:     name,
-				Mode:     0o644,
-				Size:     int64(len(content)),
-				Typeflag: tar.TypeReg,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tw.Write([]byte(content)); err != nil {
-				t.Fatal(err)
-			}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
 		}
-		_ = tw.Close()
 	}
+	_ = tw.Close()
 	_ = gz.Close()
-	sum := sha256.Sum256(buf.Bytes())
-	return buf.Bytes(), hex.EncodeToString(sum[:])
+	return buf.Bytes()
 }
 
-func TestLandingSyncer_PreviousSymlink_SparseRejection_AndReadyCheck(t *testing.T) {
+func TestLandingSyncer_AtomicSwap_SingleLatestRelease_AndNotModified(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultConfig()
 	cfg.DataDir = dir
-	cfg.LandingKeepReleases = 2
-	cfg.LandingMaxExpandedBytes = 64 * 1024
-	cfg.MinFreeDiskBytes = 1024
 	cfg.Normalize()
 
-	// Release 1
-	tgz1, sha1 := buildTarGz(t, map[string]string{"index.html": "<h1>v1</h1>", "assets/app.deadbeef.js": "v1"}, false)
+	tgz1 := buildTarGz(t, map[string]string{"index.html": "<h1>v1</h1>", "assets/v1.js": "v1"})
 	tgz1Path := filepath.Join(dir, "r1.tar.gz")
-	sha1Path := filepath.Join(dir, "r1.sha256")
 	_ = os.WriteFile(tgz1Path, tgz1, 0o644)
-	_ = os.WriteFile(sha1Path, []byte(sha1+"  r1.tar.gz\n"), 0o644)
-
 	cfg.LandingTarballURL = "file://" + tgz1Path
-	cfg.LandingSHA256URL = "file://" + sha1Path
 
-	stateDB, err := OpenStateDB(cfg.StateDBPath())
-	if err != nil {
-		t.Fatalf("OpenStateDB: %v", err)
-	}
-	defer stateDB.Close()
-
-	syncer := NewLandingSyncer(cfg, stateDB, nil)
+	syncer := NewLandingSyncer(cfg, nil)
 	if syncer.IsReady() {
 		t.Fatal("expected IsReady()=false before initial landing sync")
 	}
-	rep1, err := syncer.Run(context.Background())
-	if err != nil || !rep1.Changed || !syncer.IsReady() {
-		t.Fatalf("release 1 failed: rep=%+v err=%v ready=%v", rep1, err, syncer.IsReady())
+	changed, err := syncer.Run(context.Background())
+	if err != nil || !changed || !syncer.IsReady() {
+		t.Fatalf("release 1 failed: changed=%v err=%v ready=%v", changed, err, syncer.IsReady())
+	}
+	rel1Dir, err := filepath.EvalSymlinks(filepath.Join(cfg.LandingRoot, "current"))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// Release 2: `current` flips to v2 and `previous` points to v1 (preserving in-flight hashed assets!).
-	tgz2, sha2 := buildTarGz(t, map[string]string{"index.html": "<h1>v2</h1>", "assets/app.cafebabe.js": "v2"}, false)
+	// Unchanged source is a no-op.
+	changedAgain, err := syncer.Run(context.Background())
+	if err != nil || changedAgain {
+		t.Fatalf("expected unchanged release to skip: changed=%v err=%v", changedAgain, err)
+	}
+
+	// Release 2 replaces current atomically and removes Release 1 directory.
+	tgz2 := buildTarGz(t, map[string]string{"index.html": "<h1>v2</h1>", "assets/v2.js": "v2"})
 	tgz2Path := filepath.Join(dir, "r2.tar.gz")
-	sha2Path := filepath.Join(dir, "r2.sha256")
 	_ = os.WriteFile(tgz2Path, tgz2, 0o644)
-	_ = os.WriteFile(sha2Path, []byte(sha2+"  r2.tar.gz\n"), 0o644)
 	syncer.cfg.LandingTarballURL = "file://" + tgz2Path
-	syncer.cfg.LandingSHA256URL = "file://" + sha2Path
-
-	rep2, err := syncer.Run(context.Background())
-	if err != nil || !rep2.Changed {
-		t.Fatalf("release 2 failed: rep=%+v err=%v", rep2, err)
+	changed2, err := syncer.Run(context.Background())
+	if err != nil || !changed2 {
+		t.Fatalf("release 2 failed: changed=%v err=%v", changed2, err)
 	}
-	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "previous", "assets", "app.deadbeef.js")); err != nil {
-		t.Fatalf("expected previous symlink to retain v1 asset: %v", err)
+	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "current", "assets", "v2.js")); err != nil {
+		t.Fatalf("expected current to serve v2 asset: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "current", "assets", "app.cafebabe.js")); err != nil {
-		t.Fatalf("expected current symlink to serve v2 asset: %v", err)
-	}
-	// Completion state lives in SQLite, not in a .complete sidecar file.
-	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "releases", sha1, ".complete")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected legacy .complete sidecar file in release dir")
-	}
-	if ok, err := stateDB.HasLandingRelease(context.Background(), sha2); err != nil || !ok {
-		t.Fatalf("expected sha2 recorded in sqlite landing_releases: ok=%v err=%v", ok, err)
-	}
-
-	// Release 3 with LandingKeepReleases=2 prunes Release 1 from both disk and SQLite.
-	tgz3, sha3 := buildTarGz(t, map[string]string{"index.html": "<h1>v3</h1>"}, false)
-	tgz3Path := filepath.Join(dir, "r3.tar.gz")
-	sha3Path := filepath.Join(dir, "r3.sha256")
-	_ = os.WriteFile(tgz3Path, tgz3, 0o644)
-	_ = os.WriteFile(sha3Path, []byte(sha3+"  r3.tar.gz\n"), 0o644)
-	syncer.cfg.LandingTarballURL = "file://" + tgz3Path
-	syncer.cfg.LandingSHA256URL = "file://" + sha3Path
-	rep3, err := syncer.Run(context.Background())
-	if err != nil || !rep3.Changed || rep3.Pruned != 1 {
-		t.Fatalf("release 3 failed or did not prune v1: rep=%+v err=%v", rep3, err)
-	}
-	if ok, err := stateDB.HasLandingRelease(context.Background(), sha1); err != nil || ok {
-		t.Fatalf("expected pruned release sha1 removed from sqlite: ok=%v err=%v", ok, err)
-	}
-
-	// PAX sparse entry MUST be rejected!
-	tgzSparse, shaSparse := buildTarGz(t, map[string]string{"index.html": "<h1>sparse</h1>"}, true)
-	spPath := filepath.Join(dir, "sparse.tar.gz")
-	spSha := filepath.Join(dir, "sparse.sha256")
-	_ = os.WriteFile(spPath, tgzSparse, 0o644)
-	_ = os.WriteFile(spSha, []byte(shaSparse+"  sparse.tar.gz\n"), 0o644)
-	syncer.cfg.LandingTarballURL = "file://" + spPath
-	syncer.cfg.LandingSHA256URL = "file://" + spSha
-	if _, err := syncer.Run(context.Background()); err == nil {
-		t.Fatal("expected PAX sparse tar entry to be rejected")
+	if _, err := os.Stat(rel1Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected old release dir %s removed, keeping only latest", rel1Dir)
 	}
 }
 

@@ -177,6 +177,10 @@ func localFilePath(raw string) (string, bool, error) {
 // Do resolves redirects manually before headerDeadline (defaults to now+headerTimeout when zero).
 // Returns (resp, cancelReq, err); canceling reqCtx aborts blocked HTTP/1.1 Reads directly.
 func (c *UpstreamClient) Do(ctx context.Context, method, rawURL string, headerDeadline time.Time) (*http.Response, context.CancelFunc, error) {
+	return c.do(ctx, method, rawURL, headerDeadline, "")
+}
+
+func (c *UpstreamClient) do(ctx context.Context, method, rawURL string, headerDeadline time.Time, ifNoneMatch string) (*http.Response, context.CancelFunc, error) {
 	if headerDeadline.IsZero() {
 		headerDeadline = time.Now().Add(c.headerTimeout)
 	}
@@ -202,6 +206,9 @@ func (c *UpstreamClient) Do(ctx context.Context, method, rawURL string, headerDe
 		req.Header.Set("Accept-Encoding", "identity")
 		if c.userAgent != "" {
 			req.Header.Set("User-Agent", c.userAgent)
+		}
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
 		}
 
 		resp, err := c.http.Do(req)
@@ -370,32 +377,30 @@ func (l *AdaptiveLimiter) Stats() (activeCold, activeHot int, mode string) {
 
 // SyncStatus carries typed background worker telemetry included in /healthz and /readyz.
 type SyncStatus struct {
-	LastIndexSyncAt    string `json:"lastIndexSyncAt,omitempty"`
-	LastIndexSyncOK    *bool  `json:"lastIndexSyncOk,omitempty"`
-	LastLandingSyncAt  string `json:"lastLandingSyncAt,omitempty"`
-	LastLandingSyncOK  *bool  `json:"lastLandingSyncOk,omitempty"`
-	LastLandingRelease string `json:"lastLandingRelease,omitempty"`
+	LastIndexSyncAt   string `json:"lastIndexSyncAt,omitempty"`
+	LastIndexSyncOK   *bool  `json:"lastIndexSyncOk,omitempty"`
+	LastLandingSyncAt string `json:"lastLandingSyncAt,omitempty"`
+	LastLandingSyncOK *bool  `json:"lastLandingSyncOk,omitempty"`
 }
 
 type healthResponse struct {
-	Status             string `json:"status"`
-	IndexLoaded        bool   `json:"indexLoaded"`
-	IndexFresh         bool   `json:"indexFresh"`
-	LandingEnabled     bool   `json:"landingEnabled"`
-	LandingReady       bool   `json:"landingReady"`
-	ColdActive         int    `json:"coldActive"`
-	HotActive          int    `json:"hotActive"`
-	ColdRateMode       string `json:"coldRateMode"`
-	HotBlobs           int64  `json:"hotBlobs"`
-	Entries            *int   `json:"entries,omitempty"`
-	AllowedURLs        *int   `json:"allowedUrls,omitempty"`
-	UniqueBlobs        *int   `json:"uniqueBlobs,omitempty"`
-	IndexAgeSec        *int   `json:"indexAgeSec,omitempty"`
-	LastIndexSyncAt    string `json:"lastIndexSyncAt,omitempty"`
-	LastIndexSyncOK    *bool  `json:"lastIndexSyncOk,omitempty"`
-	LastLandingSyncAt  string `json:"lastLandingSyncAt,omitempty"`
-	LastLandingSyncOK  *bool  `json:"lastLandingSyncOk,omitempty"`
-	LastLandingRelease string `json:"lastLandingRelease,omitempty"`
+	Status            string `json:"status"`
+	IndexLoaded       bool   `json:"indexLoaded"`
+	IndexFresh        bool   `json:"indexFresh"`
+	LandingEnabled    bool   `json:"landingEnabled"`
+	LandingReady      bool   `json:"landingReady"`
+	ColdActive        int    `json:"coldActive"`
+	HotActive         int    `json:"hotActive"`
+	ColdRateMode      string `json:"coldRateMode"`
+	HotBlobs          int64  `json:"hotBlobs"`
+	Entries           *int   `json:"entries,omitempty"`
+	AllowedURLs       *int   `json:"allowedUrls,omitempty"`
+	UniqueBlobs       *int   `json:"uniqueBlobs,omitempty"`
+	IndexAgeSec       *int   `json:"indexAgeSec,omitempty"`
+	LastIndexSyncAt   string `json:"lastIndexSyncAt,omitempty"`
+	LastIndexSyncOK   *bool  `json:"lastIndexSyncOk,omitempty"`
+	LastLandingSyncAt string `json:"lastLandingSyncAt,omitempty"`
+	LastLandingSyncOK *bool  `json:"lastLandingSyncOk,omitempty"`
 }
 
 // Server serves /index/, /blob/, /healthz, and /readyz from a single consistent Snapshot.
@@ -496,7 +501,7 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 		Status:         "ok",
 		IndexLoaded:    snap != nil,
 		IndexFresh:     fresh,
-		LandingEnabled: s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "" && s.cfg.LandingSyncInterval.Std() > 0,
+		LandingEnabled: s.cfg.LandingTarballURL != "" && s.cfg.LandingSyncInterval.Std() > 0,
 		LandingReady:   s.isLandingReady(),
 		ColdActive:     activeCold,
 		HotActive:      activeHot,
@@ -522,7 +527,6 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 		resp.LastIndexSyncOK = extra.LastIndexSyncOK
 		resp.LastLandingSyncAt = extra.LastLandingSyncAt
 		resp.LastLandingSyncOK = extra.LastLandingSyncOK
-		resp.LastLandingRelease = extra.LastLandingRelease
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

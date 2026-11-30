@@ -28,14 +28,9 @@ CREATE TABLE IF NOT EXISTS gc_marks (
 	marked_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS landing_releases (
-	sha256       TEXT PRIMARY KEY,
-	completed_at INTEGER NOT NULL
-);
 `
 
-// StateDB stores all persistent runtime state (index snapshots, blob GC grace marks,
-// and completed landing release records) in a single SQLite database.
+// StateDB stores persistent runtime state (index snapshots and blob GC grace marks) in SQLite.
 type StateDB struct {
 	db *sql.DB
 }
@@ -133,34 +128,4 @@ func (s *StateDB) ReplaceGCMarks(ctx context.Context, marks map[string]time.Time
 		}
 	}
 	return tx.Commit()
-}
-
-func (s *StateDB) MarkLandingRelease(ctx context.Context, sha256 string, completedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO landing_releases (sha256, completed_at)
-		 VALUES (?, ?)
-		 ON CONFLICT(sha256) DO UPDATE SET completed_at = excluded.completed_at`,
-		sha256, completedAt.UTC().UnixNano(),
-	)
-	return err
-}
-
-func (s *StateDB) HasLandingRelease(ctx context.Context, sha256 string) (bool, error) {
-	var one int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT 1 FROM landing_releases WHERE sha256 = ?`,
-		sha256,
-	).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (s *StateDB) DeleteLandingRelease(ctx context.Context, sha256 string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM landing_releases WHERE sha256 = ?`, sha256)
-	return err
 }

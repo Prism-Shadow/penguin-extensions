@@ -8,7 +8,7 @@ puller via a single `config.json`.
 
 - **Single authoritative publisher (decoupled from warming):** One background loop
   fetches and validates `index.json` (`encoding/json/v2`, rejecting duplicate/case-variant
-  keys, supporting explicit empty `[]` deny-all generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks and landing release state) scoped to `indexSourceUrl`, and atomically swaps one
+  keys, supporting explicit empty `[]` deny-all generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks) scoped to `indexSourceUrl`, and atomically swaps one
   `Snapshot` serving both `/index/index.json` and `/blob/*` authorization. A separate
   goroutine warms hot blobs and runs GC so revocation polls are never blocked by blob
   downloads.
@@ -59,12 +59,7 @@ upgrading the service.
   "syncTimeout": "15m",
   "landingRoot": "/srv/penguin/landing",
   "landingTarballUrl": "",
-  "landingSha256Url": "",
   "landingSyncInterval": "15m",
-  "landingKeepReleases": 3,
-  "landingMaxTarballBytes": 134217728,
-  "landingMaxExpandedBytes": 268435456,
-  "landingMaxFiles": 10000,
   "trustProxyHeaders": true,
   "maxRedirects": 10,
   "upstreamHeaderTimeout": "15s",
