@@ -1,0 +1,15 @@
+.git
+.github
+docs
+node_modules
+packages
+plugin-index
+skills
+src
+*.md
+package.json
+pnpm-lock.yaml
+pnpm-workspace.yaml
+tsconfig.json
+.prettierignore
+.prettierrc.json

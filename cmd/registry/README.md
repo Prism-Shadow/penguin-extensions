@@ -85,3 +85,14 @@ CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin
 # CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags libsqlite3 -trimpath -ldflags="-s -w" -o bin/penguin-registry ./cmd/registry
 ./bin/penguin-registry check-config --config /path/to/config.json
 ```
+
+## Container Image (Non-Root, System `libsqlite3`)
+
+```bash
+docker build -f cmd/registry/Dockerfile -t penguin-registry:latest .
+docker run --rm penguin-registry:latest version
+```
+
+Runs as non-root user `penguin-srv` (`10001:10001`) on `debian:bookworm-slim`, dynamically
+linked against Debian's `libsqlite3-0` (`-tags libsqlite3`) so SQLite CVEs are patched via
+base-image security updates.

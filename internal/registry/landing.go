@@ -104,7 +104,7 @@ func (s *LandingSyncer) Run(ctx context.Context) (bool, error) {
 	oldTarget, _ := filepath.EvalSymlinks(currentLink)
 
 	tmpLink := filepath.Join(s.cfg.LandingRoot, fmt.Sprintf(".current.tmp.%d", time.Now().UnixNano()))
-	if err := os.Symlink(nextDir, tmpLink); err != nil {
+	if err := os.Symlink(filepath.Base(nextDir), tmpLink); err != nil {
 		return false, err
 	}
 	if err := os.Rename(tmpLink, currentLink); err != nil {
