@@ -1,8 +1,9 @@
 # Penguin Registry (`cmd/registry`)
 
-Lightweight Go binary serving the PenguinHarness plugin index (`/index/v1/index.json`),
-allowlisted release blob accelerator (`/blob/*`), and immutable static landing-page
-puller via a single `config.json`.
+Lightweight Go binary implementing the PRFC-0006 Index Server (`/index/v1/index.json`,
+`/assets/<name>/<version>/{icon.svg,README.md}`), content-addressed Blob Server
+(`/blob/v1/<alg>:<safeBase64>`), and immutable static landing-page puller via a single
+`config.json`.
 
 ## Architecture & Guarantees
 
@@ -12,8 +13,8 @@ puller via a single `config.json`.
   `Snapshot` serving both `/index/v1/index.json` and `/blob/*` authorization. A separate
   goroutine warms hot blobs and runs GC so revocation polls are never blocked by blob
   downloads.
-- **No allowlist bypass & fail-closed staleness:** Every `/blob/*` request (including
-  `/blob/<key>.tgz`) is authorized against the active `Snapshot` before touching disk
+- **No allowlist bypass & fail-closed staleness:** Every `/blob/v1/<alg>:<safeBase64>`
+  and `/assets/*` request is authorized against the active `Snapshot` before touching disk
   or upstream (`403` for unlisted or revoked entries). If index authority exceeds
   `indexMaxAge`, `/readyz` and `/blob/*` fail closed with `503`.
 - **Cold SHA-512 binding & unlimited streaming:** Cold streams impose no object-size cap

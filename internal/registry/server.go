@@ -407,13 +407,15 @@ type healthResponse struct {
 	LastLandingSyncOK *bool  `json:"lastLandingSyncOk,omitempty"`
 }
 
-// Server serves /index/, /blob/, /healthz, and /readyz from a single consistent Snapshot.
+// Server serves /index/, /assets/, /blob/v1/, /healthz, and /readyz from a single consistent Snapshot.
 type Server struct {
 	cfg          Config
 	store        *Store
 	upstream     *UpstreamClient
 	limiter      *AdaptiveLimiter
 	indexSem     chan struct{}
+	assetMu      sync.Mutex
+	assetLocks   map[string]*sync.Mutex
 	mux          *http.ServeMux
 	logger       *slog.Logger
 	bufPool      sync.Pool
@@ -427,14 +429,15 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:      cfg,
-		store:    store,
-		upstream: NewUpstreamClient(cfg),
-		limiter:  NewAdaptiveLimiter(cfg),
-		indexSem: make(chan struct{}, max(cfg.MaxIndexConcurrency, 1)),
-		mux:      http.NewServeMux(),
-		logger:   logger,
-		bufPool:  sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
+		cfg:        cfg,
+		store:      store,
+		upstream:   NewUpstreamClient(cfg),
+		limiter:    NewAdaptiveLimiter(cfg),
+		indexSem:   make(chan struct{}, max(cfg.MaxIndexConcurrency, 1)),
+		assetLocks: make(map[string]*sync.Mutex),
+		mux:        http.NewServeMux(),
+		logger:     logger,
+		bufPool:    sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
 	}
 	// Go 1.22+ ServeMux "GET ..." matches GET and HEAD and returns 405 with Allow header for other methods.
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
@@ -457,10 +460,11 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /index/v2/catalog.json", s.handleIndexV2Catalog)
 	s.mux.HandleFunc("GET /index/v2/pkg/{rest...}", s.handleIndexV2Pkg)
 	s.mux.HandleFunc("GET /index/v2/meta/{rest...}", s.handleIndexV2Meta)
+	s.mux.HandleFunc("GET /assets/{rest...}", s.handleAsset)
+	s.mux.HandleFunc("GET /blob/v1/{spec}", s.handleBlobV1)
 	s.mux.HandleFunc("GET /blob/mirror", s.handleMirrorQuery)
 	s.mux.HandleFunc("GET /blob/gh/{rest...}", s.makePrefixMirror("https://github.com"))
 	s.mux.HandleFunc("GET /blob/npm/{rest...}", s.makePrefixMirror("https://registry.npmjs.org"))
-	s.mux.HandleFunc("GET /blob/{file}", s.handleBlobByKey)
 	return s
 }
 
@@ -566,7 +570,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIndexRedirect(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, "/index/index.json", http.StatusFound)
+	http.Redirect(w, r, "/index/v1/index.json", http.StatusFound)
 }
 
 func (s *Server) handleIndexV1Redirect(w http.ResponseWriter, r *http.Request) {
@@ -641,7 +645,7 @@ func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	s.serveIndexDoc(w, r, "index.json", StaticDoc{Raw: snap.RawJSON, ETag: snap.ETag}, snap.UpdatedAt)
+	s.serveIndexDoc(w, r, "index.json", snap.PublicV1, snap.UpdatedAt)
 }
 
 func (s *Server) handleIndexV2Catalog(w http.ResponseWriter, r *http.Request) {
@@ -738,9 +742,12 @@ func (s *Server) serveCanonicalURL(w http.ResponseWriter, r *http.Request, canon
 	s.serveAuthorizedBlob(w, r, blob, []Channel{{Kind: blob.ChannelKind, URL: canonical}}, false)
 }
 
-func (s *Server) handleBlobByKey(w http.ResponseWriter, r *http.Request) {
-	key, ok := strings.CutSuffix(r.PathValue("file"), ".tgz")
-	if !ok || !blobKeyRe.MatchString(key) {
+// handleBlobV1 serves the single canonical PRFC-0006 content-addressed blob endpoint:
+// GET /blob/v1/<alg>:<safeBase64> (currently sha512:<86-char unpadded base64url>).
+// Filename-suffix aliases (such as .tgz) are intentionally rejected to avoid CDN cache fragmentation.
+func (s *Server) handleBlobV1(w http.ResponseWriter, r *http.Request) {
+	alg, key, ok := strings.Cut(r.PathValue("spec"), ":")
+	if !ok || alg != "sha512" || !blobKeyRe.MatchString(key) {
 		http.NotFound(w, r)
 		return
 	}
@@ -756,6 +763,149 @@ func (s *Server) handleBlobByKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveAuthorizedBlob(w, r, blob, blob.Channels, true)
+}
+
+func (s *Server) lockAssetKey(key string) func() {
+	s.assetMu.Lock()
+	mu, ok := s.assetLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.assetLocks[key] = mu
+	}
+	s.assetMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// handleAsset serves verified display assets (icon.svg, README.md) under GET /assets/<name>/<version>/<file>.
+// Assets are extracted exclusively from tarballs that pass SHA-512 verification against entry.integrity.
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	asset, ok := snap.ByAsset[r.PathValue("rest")]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if err := s.ensureAssetReady(r.Context(), asset); err != nil {
+		s.logger.Warn("failed to prepare verified asset", "pkg", asset.Name, "version", asset.Version, "file", asset.File, "err", err)
+		http.Error(w, "asset unavailable", http.StatusBadGateway)
+		return
+	}
+	fp, err := AssetFilePath(s.cfg.AssetsDir, asset.Key, asset.File)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := os.ReadFile(fp)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "asset read error", http.StatusInternalServerError)
+		return
+	}
+
+	switch asset.File {
+	case assetIconFile:
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	case assetReadmeFile:
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", assetETag(data))
+	dw := &deadlineBodyWriter{ResponseWriter: w, stall: s.stallDuration()}
+	defer dw.finish()
+	http.ServeContent(dw, r, asset.File, snap.UpdatedAt, bytes.NewReader(data))
+}
+
+func (s *Server) ensureAssetReady(ctx context.Context, asset AllowedAsset) error {
+	if IsAssetsExtracted(s.cfg.AssetsDir, asset.Key) {
+		return nil
+	}
+	unlock := s.lockAssetKey(asset.Key)
+	defer unlock()
+	if IsAssetsExtracted(s.cfg.AssetsDir, asset.Key) {
+		return nil
+	}
+	if err := EnsureAssetsFromHotBlob(s.cfg.BlobsDir, s.cfg.AssetsDir, asset.Key); err == nil {
+		return nil
+	}
+	return s.fetchAndExtractColdAssets(ctx, asset)
+}
+
+func (s *Server) fetchAndExtractColdAssets(ctx context.Context, asset AllowedAsset) error {
+	if err := os.MkdirAll(s.cfg.AssetsDir, 0o755); err != nil {
+		return err
+	}
+	maxSize := int64(maxColdAssetTgzSize)
+	if s.cfg.HotMaxFileBytes > 0 && s.cfg.HotMaxFileBytes < maxSize {
+		maxSize = s.cfg.HotMaxFileBytes
+	}
+
+	var lastErr error
+	for _, ch := range asset.Channels {
+		resp, cancel, err := s.upstream.Do(ctx, http.MethodGet, ch.URL, time.Time{})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK || !hasNoTransferCompression(resp.Header) {
+			cancel()
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("%s HTTP %d", ch.Kind, resp.StatusCode)
+			continue
+		}
+		if resp.ContentLength > maxSize {
+			cancel()
+			_ = resp.Body.Close()
+			lastErr = errors.New("tarball exceeds cold asset limit")
+			continue
+		}
+		f, err := os.CreateTemp(s.cfg.AssetsDir, ".cold-tgz-*.tmp")
+		if err != nil {
+			cancel()
+			_ = resp.Body.Close()
+			return err
+		}
+		tmpPath := f.Name()
+		h := sha512.New()
+		n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxSize+1))
+		cancel()
+		_ = resp.Body.Close()
+		_ = f.Close()
+		if copyErr != nil || n == 0 || n > maxSize || (resp.ContentLength > 0 && n != resp.ContentLength) {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("cold asset download failed (%d bytes): %v", n, copyErr)
+			continue
+		}
+		var sum [sha512.Size]byte
+		h.Sum(sum[:0])
+		if got := IntegrityFromDigest(sum); got != asset.Integrity {
+			_ = os.Remove(tmpPath)
+			lastErr = errors.New("sha512 mismatch")
+			continue
+		}
+		extractErr := ExtractVerifiedTarballAssets(tmpPath, s.cfg.AssetsDir, asset.Key)
+		_ = os.Remove(tmpPath)
+		if extractErr != nil {
+			lastErr = extractErr
+			continue
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no usable upstream channel")
+	}
+	return lastErr
 }
 
 func (s *Server) serveAuthorizedBlob(w http.ResponseWriter, r *http.Request, blob AllowedBlob, channels []Channel, immutableByDigest bool) {

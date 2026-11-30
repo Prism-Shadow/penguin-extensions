@@ -109,13 +109,24 @@ type AllowedBlob struct {
 	Channels    []Channel
 }
 
-// Snapshot holds ONE consistent generation of both the public index.json bytes and its allowlist tables.
+type AllowedAsset struct {
+	Name      string
+	Version   string
+	File      string
+	Integrity string
+	Key       string
+	Channels  []Channel
+}
+
+// Snapshot holds ONE consistent generation of the upstream index bytes, public index docs, and allowlist tables.
 type Snapshot struct {
 	RawJSON   []byte
 	ETag      string
+	PublicV1  StaticDoc
 	Entries   []Entry
 	ByURL     map[string]AllowedBlob
 	ByKey     map[string]AllowedBlob
+	ByAsset   map[string]AllowedAsset
 	V2Catalog StaticDoc
 	V2Pkg     map[string]StaticDoc
 	V2Meta    map[string]StaticDoc
@@ -149,8 +160,15 @@ func CompareSemver(a, b string) int {
 	return semver.Compare("v"+strings.TrimPrefix(a, "v"), "v"+strings.TrimPrefix(b, "v"))
 }
 
-// BuildSnapshot parses and validates index.json via Go's stdlib encoding/json/v2.
+// BuildSnapshot parses and validates index.json via Go's stdlib encoding/json/v2 without URL rewriting.
 func BuildSnapshot(raw []byte, allowLoopback bool) (*Snapshot, error) {
+	return BuildSnapshotWithBase(raw, allowLoopback, "")
+}
+
+// BuildSnapshotWithBase parses and validates index.json, optionally rewriting ONLY display asset URLs
+// (icon and readme) to <publicBaseURL>/assets/<name>/<version>/{icon.svg,README.md}.
+// Name, version, integrity, and channels are never modified.
+func BuildSnapshotWithBase(raw []byte, allowLoopback bool, publicBaseURL string) (*Snapshot, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, errors.New("index.json must be a JSON array")
@@ -162,21 +180,44 @@ func BuildSnapshot(raw []byte, allowLoopback bool) (*Snapshot, error) {
 
 	byURL := make(map[string]AllowedBlob, len(entries))
 	byKey := make(map[string]AllowedBlob, len(entries))
+	byAsset := make(map[string]AllowedAsset, len(entries)*2)
 	keyChannelSeen := make(map[string]map[string]struct{}, len(entries))
 	for i, e := range entries {
-		if err := validateAndIndexEntry(i, e, allowLoopback, byURL, byKey, keyChannelSeen); err != nil {
+		if err := validateAndIndexEntry(i, e, allowLoopback, byURL, byKey, byAsset, keyChannelSeen); err != nil {
 			return nil, err
 		}
 	}
 
 	rawCopy := bytes.Clone(raw)
-	v2Catalog, v2Pkg, v2Meta := buildV2Docs(entries)
+	rawETag := etagForBytes(rawCopy)
+	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+
+	publicEntries := entries
+	publicV1 := StaticDoc{Raw: rawCopy, ETag: rawETag}
+	if base != "" {
+		publicEntries = make([]Entry, len(entries))
+		for i, e := range entries {
+			pe := e
+			if pe.Icon != "" {
+				pe.Icon = fmt.Sprintf("%s/assets/%s/%s/%s", base, pe.Name, pe.Version, assetIconFile)
+			}
+			if pe.Readme != "" {
+				pe.Readme = fmt.Sprintf("%s/assets/%s/%s/%s", base, pe.Name, pe.Version, assetReadmeFile)
+			}
+			publicEntries[i] = pe
+		}
+		publicV1 = makeStaticDoc(publicEntries)
+	}
+
+	v2Catalog, v2Pkg, v2Meta := buildV2Docs(publicEntries)
 	return &Snapshot{
 		RawJSON:   rawCopy,
-		ETag:      etagForBytes(rawCopy),
+		ETag:      rawETag,
+		PublicV1:  publicV1,
 		Entries:   entries,
 		ByURL:     byURL,
 		ByKey:     byKey,
+		ByAsset:   byAsset,
 		V2Catalog: v2Catalog,
 		V2Pkg:     v2Pkg,
 		V2Meta:    v2Meta,
@@ -190,6 +231,7 @@ func validateAndIndexEntry(
 	allowLoopback bool,
 	byURL map[string]AllowedBlob,
 	byKey map[string]AllowedBlob,
+	byAsset map[string]AllowedAsset,
 	keyChannelSeen map[string]map[string]struct{},
 ) error {
 	if strings.TrimSpace(e.Name) == "" {
@@ -256,6 +298,24 @@ func validateAndIndexEntry(
 		acc.Channels = append(acc.Channels, ch)
 	}
 	byKey[key] = acc
+	if e.Icon != "" {
+		assetKey := e.Name + "/" + e.Version + "/" + assetIconFile
+		if _, exists := byAsset[assetKey]; !exists {
+			byAsset[assetKey] = AllowedAsset{
+				Name: e.Name, Version: e.Version, File: assetIconFile,
+				Integrity: e.Integrity, Key: key, Channels: ordered,
+			}
+		}
+	}
+	if e.Readme != "" {
+		assetKey := e.Name + "/" + e.Version + "/" + assetReadmeFile
+		if _, exists := byAsset[assetKey]; !exists {
+			byAsset[assetKey] = AllowedAsset{
+				Name: e.Name, Version: e.Version, File: assetReadmeFile,
+				Integrity: e.Integrity, Key: key, Channels: ordered,
+			}
+		}
+	}
 	return nil
 }
 
@@ -288,8 +348,13 @@ func HotBlobPath(blobsDir, key string) (string, error) {
 	return filepath.Join(blobsDir, hex.EncodeToString(prefix[:1]), hex.EncodeToString(prefix[1:2]), key+".tgz"), nil
 }
 
-// LoadFromDB loads a persisted source-scoped index snapshot from SQLite.
+// LoadFromDB loads a persisted source-scoped index snapshot from SQLite without URL rewriting.
 func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, allowLoopback bool) (*Snapshot, error) {
+	return s.LoadFromDBWithBase(ctx, db, sourceURL, allowLoopback, "")
+}
+
+// LoadFromDBWithBase loads a persisted source-scoped index snapshot from SQLite and applies publicBaseURL rewriting.
+func (s *Store) LoadFromDBWithBase(ctx context.Context, db *StateDB, sourceURL string, allowLoopback bool, publicBaseURL string) (*Snapshot, error) {
 	raw, updatedAt, ok, err := db.LoadIndexSnapshot(ctx, sourceURL)
 	if err != nil {
 		return nil, err
@@ -297,7 +362,7 @@ func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, a
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
-	snap, err := BuildSnapshot(raw, allowLoopback)
+	snap, err := BuildSnapshotWithBase(raw, allowLoopback, publicBaseURL)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -345,7 +346,7 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 		t.Fatalf("missing v2 pkg status=%d want 404", respMissing.StatusCode)
 	}
 
-	respCold, err := http.Get(ts.URL + "/blob/" + keyCold + ".tgz")
+	respCold, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyCold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +440,7 @@ func TestServer_ColdStartupCoversFirstByte_AndMidBodyStallCancels(t *testing.T) 
 
 	// Candidate #1 stalls at byte 0 -> MUST fail over cleanly to candidate #2 within the shared startup budget!
 	t0 := time.Now()
-	respFailover, err := http.Get(ts.URL + "/blob/" + keyGood + ".tgz")
+	respFailover, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyGood)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,7 +454,7 @@ func TestServer_ColdStartupCoversFirstByte_AndMidBodyStallCancels(t *testing.T) 
 	}
 
 	// Mid-body stall cancels upstream directly & releases cold slot.
-	respMid, err := http.Get(ts.URL + "/blob/" + keyMid + ".tgz")
+	respMid, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyMid)
 	if err == nil {
 		_, _ = io.ReadAll(respMid.Body)
 		respMid.Body.Close()
@@ -762,7 +763,7 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 	defer ts.Close()
 
 	// Tampered upstream must fail mid-stream (incomplete body, never full Content-Length).
-	respT, err := http.Get(ts.URL + "/blob/" + keyGood + ".tgz")
+	respT, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyGood)
 	if err == nil {
 		gotT, rerr := io.ReadAll(respT.Body)
 		respT.Body.Close()
@@ -772,7 +773,7 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 	}
 
 	// Zero-length 200 rejected (502).
-	respZ, err := http.Get(ts.URL + "/blob/" + keyZero + ".tgz")
+	respZ, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyZero)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,7 +783,7 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 	}
 
 	// Redirect loop exceeding MaxRedirects rejected (502).
-	respL, err := http.Get(ts.URL + "/blob/" + keyLoop + ".tgz")
+	respL, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyLoop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +793,7 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 	}
 
 	// >64 MiB (65 MiB) cold stream succeeds with exact Content-Length, zero Content-Encoding, and valid SHA-512.
-	respBig, err := http.Get(ts.URL + "/blob/" + keyBig + ".tgz")
+	respBig, err := http.Get(ts.URL + "/blob/v1/sha512:" + keyBig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,5 +821,267 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 	uc.http.Transport = httpsUp.Client().Transport
 	if _, _, err := uc.Do(context.Background(), http.MethodGet, httpsUp.URL+"/start.tgz", time.Now().Add(5*time.Second)); err == nil || !strings.Contains(err.Error(), "downgrade") {
 		t.Fatalf("expected https->http downgrade rejection, got %v", err)
+	}
+}
+
+func makeTestPluginTgz(t *testing.T, iconSVG, readmeMD string) ([]byte, string, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	writeEntry := func(name, content string) {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEntry("package/package.json", `{"name":"@acme/demo","version":"1.0.0"}`)
+	if iconSVG != "" {
+		writeEntry("package/icon.svg", iconSVG)
+	}
+	if readmeMD != "" {
+		writeEntry("package/README.md", readmeMD)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	sum := sha512.Sum512(raw)
+	integ := IntegrityFromDigest(sum)
+	key, err := BlobKeyFromIntegrity(integ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, integ, key
+}
+
+func TestServer_BlobV1_CanonicalOnly_And_Range(t *testing.T) {
+	payload := []byte("0123456789abcdef-prfc0006-blob-v1")
+	sum := sha512.Sum512(payload)
+	integ := IntegrityFromDigest(sum)
+	key, err := BlobKeyFromIntegrity(integ)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.DataDir = tmp
+	cfg.AllowLoopbackUpstream = true
+	cfg.Normalize()
+
+	hotPath, err := HotBlobPath(cfg.BlobsDir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(hotPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hotPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idxJSON := fmt.Sprintf(`[{
+		"name":"@acme/demo","version":"1.0.0","description":"demo","authors":["a"],"license":"MIT",
+		"integrity":%q,"channels":[{"kind":"github","url":"https://github.com/acme/demo/releases/download/v1/demo.tgz"}]
+	}]`, integ)
+	snap, err := BuildSnapshot([]byte(idxJSON), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{}
+	store.Set(snap)
+	ts := httptest.NewServer(NewServer(cfg, store, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer ts.Close()
+
+	// Canonical /blob/v1/sha512:<safeBase64> succeeds and supports HTTP Range.
+	reqRange, _ := http.NewRequest(http.MethodGet, ts.URL+"/blob/v1/sha512:"+key, nil)
+	reqRange.Header.Set("Range", "bytes=0-9")
+	respRange, err := http.DefaultClient.Do(reqRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, _ := io.ReadAll(respRange.Body)
+	respRange.Body.Close()
+	if respRange.StatusCode != http.StatusPartialContent || string(part) != "0123456789" {
+		t.Fatalf("range status=%d body=%q want 206/0123456789", respRange.StatusCode, string(part))
+	}
+
+	// Suffix alias (.tgz), legacy /blob/<key>.tgz, and unknown algorithm MUST 404 (no CDN cache fragmentation).
+	for _, badPath := range []string{
+		"/blob/v1/sha512:" + key + ".tgz",
+		"/blob/" + key + ".tgz",
+		"/blob/v1/md5:" + key,
+		"/blob/v1/not-a-valid-spec",
+	} {
+		resp, err := http.Get(ts.URL + badPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("path %s got status=%d want 404", badPath, resp.StatusCode)
+		}
+	}
+
+	// Well-formed but unlisted key MUST 403.
+	otherSum := sha512.Sum512([]byte("other-unlisted-package"))
+	otherKey, _ := BlobKeyFromIntegrity(IntegrityFromDigest(otherSum))
+	resp403, err := http.Get(ts.URL + "/blob/v1/sha512:" + otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp403.Body.Close()
+	if resp403.StatusCode != http.StatusForbidden {
+		t.Fatalf("unlisted key got status=%d want 403", resp403.StatusCode)
+	}
+}
+
+func TestServer_PublicBaseURL_And_VerifiedAssets(t *testing.T) {
+	iconWant := `<svg xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="10"/></svg>`
+	readmeWant := "# Demo Plugin\n\nVerified from tarball.\n"
+	tgzBytes, integ, key := makeTestPluginTgz(t, iconWant, readmeWant)
+
+	tamperedBytes, _, _ := makeTestPluginTgz(t, `<svg>evil</svg>`, "evil")
+	tamperedMode := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tamperedMode {
+			_, _ = w.Write(tamperedBytes)
+			return
+		}
+		_, _ = w.Write(tgzBytes)
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.DataDir = tmp
+	cfg.PublicBaseURL = "https://plugins.penguin.ooo/"
+	cfg.AllowLoopbackUpstream = true
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config validate failed: %v", err)
+	}
+
+	rawIdx := fmt.Sprintf(`[{
+		"name":"@acme/demo","version":"1.0.0","description":"demo","authors":["a"],"license":"MIT",
+		"icon":"https://prism-shadow.github.io/penguin-harness-plugins/assets/@acme/demo/1.0.0/icon.svg",
+		"readme":"https://prism-shadow.github.io/penguin-harness-plugins/assets/@acme/demo/1.0.0/README.md",
+		"integrity":%q,"channels":[{"kind":"github","url":%q}]
+	}]`, integ, upstream.URL+"/demo-1.0.0.tgz")
+
+	snap, err := BuildSnapshotWithBase([]byte(rawIdx), true, cfg.PublicBaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{}
+	store.Set(snap)
+	ts := httptest.NewServer(NewServer(cfg, store, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer ts.Close()
+
+	// 1. Served /index/v1/index.json rewrites ONLY icon and readme, preserving integrity and channels verbatim.
+	respIdx, err := http.Get(ts.URL + "/index/v1/index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBody, _ := io.ReadAll(respIdx.Body)
+	respIdx.Body.Close()
+	if respIdx.StatusCode != http.StatusOK {
+		t.Fatalf("index v1 status=%d", respIdx.StatusCode)
+	}
+	var gotEntries []Entry
+	if err := jsonv2.Unmarshal(idxBody, &gotEntries); err != nil || len(gotEntries) != 1 {
+		t.Fatalf("decode rewritten v1 index failed: %v", err)
+	}
+	got := gotEntries[0]
+	if got.Icon != "https://plugins.penguin.ooo/assets/@acme/demo/1.0.0/icon.svg" {
+		t.Fatalf("unexpected rewritten icon=%q", got.Icon)
+	}
+	if got.Readme != "https://plugins.penguin.ooo/assets/@acme/demo/1.0.0/README.md" {
+		t.Fatalf("unexpected rewritten readme=%q", got.Readme)
+	}
+	if got.Integrity != integ || len(got.Channels) != 1 || got.Channels[0].Kind != "github" || got.Channels[0].URL != upstream.URL+"/demo-1.0.0.tgz" {
+		t.Fatalf("integrity or channels mutated unexpectedly: %+v", got)
+	}
+
+	// 2. /index/v2/meta/@acme/demo.json carries the same rewritten asset URLs.
+	respMeta, err := http.Get(ts.URL + "/index/v2/meta/@acme/demo.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBody, _ := io.ReadAll(respMeta.Body)
+	respMeta.Body.Close()
+	var gotMeta V2PkgMeta
+	if err := jsonv2.Unmarshal(metaBody, &gotMeta); err != nil {
+		t.Fatal(err)
+	}
+	if gotMeta.Icon != got.Icon || gotMeta.Readme != got.Readme {
+		t.Fatalf("v2 meta asset URLs mismatch: %+v", gotMeta)
+	}
+
+	// 3. Tampered upstream tarball MUST be rejected (502) and never extracted (RFC Invariant).
+	tamperedMode = true
+	respBad, err := http.Get(ts.URL + "/assets/@acme/demo/1.0.0/icon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadGateway {
+		t.Fatalf("tampered asset upstream got status=%d want 502", respBad.StatusCode)
+	}
+	if IsAssetsExtracted(cfg.AssetsDir, key) {
+		t.Fatal("tampered tarball must not mark assets extracted")
+	}
+
+	// 4. Valid upstream tarball verifies SHA-512, extracts icon.svg + README.md, and serves with safe headers.
+	tamperedMode = false
+	respIcon, err := http.Get(ts.URL + "/assets/@acme/demo/1.0.0/icon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	iconBody, _ := io.ReadAll(respIcon.Body)
+	respIcon.Body.Close()
+	if respIcon.StatusCode != http.StatusOK || string(iconBody) != iconWant {
+		t.Fatalf("icon status=%d body=%q", respIcon.StatusCode, string(iconBody))
+	}
+	if !strings.HasPrefix(respIcon.Header.Get("Content-Type"), "image/svg+xml") ||
+		respIcon.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		!strings.Contains(respIcon.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("icon headers missing security posture: ct=%q nosniff=%q csp=%q",
+			respIcon.Header.Get("Content-Type"), respIcon.Header.Get("X-Content-Type-Options"), respIcon.Header.Get("Content-Security-Policy"))
+	}
+
+	respReadme, err := http.Get(ts.URL + "/assets/@acme/demo/1.0.0/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readmeBody, _ := io.ReadAll(respReadme.Body)
+	respReadme.Body.Close()
+	if respReadme.StatusCode != http.StatusOK || string(readmeBody) != readmeWant {
+		t.Fatalf("readme status=%d body=%q", respReadme.StatusCode, string(readmeBody))
+	}
+	if !strings.HasPrefix(respReadme.Header.Get("Content-Type"), "text/markdown") {
+		t.Fatalf("unexpected readme content-type: %q", respReadme.Header.Get("Content-Type"))
+	}
+
+	// 5. Non-allowlisted asset path MUST 404.
+	resp404, err := http.Get(ts.URL + "/assets/@acme/demo/1.0.0/package.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-allowlisted asset got status=%d want 404", resp404.StatusCode)
 	}
 }

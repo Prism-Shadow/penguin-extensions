@@ -113,6 +113,11 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 		}
 		if _, ok := existing[target.key]; ok {
 			rep.HotAlreadyCached++
+			if target.hasAssets {
+				if aerr := EnsureAssetsFromHotBlob(s.cfg.BlobsDir, s.cfg.AssetsDir, target.key); aerr != nil {
+					s.logger.Warn("asset extraction from cached blob failed", "pkg", target.name, "version", target.version, "err", aerr)
+				}
+			}
 			continue
 		}
 		if s.cfg.HotDiskBudgetBytes > 0 && usedBytes >= s.cfg.HotDiskBudgetBytes {
@@ -134,6 +139,11 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 			rep.HotDownloaded++
 			usedBytes += sz
 			existing[target.key] = sz
+			if target.hasAssets {
+				if aerr := EnsureAssetsFromHotBlob(s.cfg.BlobsDir, s.cfg.AssetsDir, target.key); aerr != nil {
+					s.logger.Warn("asset extraction from downloaded blob failed", "pkg", target.name, "version", target.version, "err", aerr)
+				}
+			}
 		case dlSkipSize:
 			rep.HotSkippedSize++
 		case dlSkipBudget:
@@ -145,6 +155,7 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 		}
 	}
 
+	pruneOrphanAssetDirs(s.cfg.AssetsDir, snap.ByKey)
 	rep.HotBlobCount = len(existing)
 	rep.HotTotalBytes = usedBytes
 	return rep, nil
@@ -153,6 +164,7 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 type hotTarget struct {
 	name, version, integrity, key string
 	channels                      []Channel
+	hasAssets                     bool
 }
 
 func planHotBlobs(entries []Entry, perPkg int) []hotTarget {
@@ -187,7 +199,7 @@ func planHotBlobs(entries []Entry, perPkg int) []hotTarget {
 				continue
 			}
 			seen[key] = struct{}{}
-			out = append(out, hotTarget{e.Name, e.Version, e.Integrity, key, prioritizeChannels(e.Channels)})
+			out = append(out, hotTarget{e.Name, e.Version, e.Integrity, key, prioritizeChannels(e.Channels), e.Icon != "" || e.Readme != ""})
 		}
 	}
 	return out
@@ -411,7 +423,7 @@ func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, err
 		if err != nil {
 			return nil, err
 		}
-		return BuildSnapshot(raw, s.cfg.AllowLoopbackUpstream)
+		return BuildSnapshotWithBase(raw, s.cfg.AllowLoopbackUpstream, s.cfg.PublicBaseURL)
 	}
 	resp, cancel, err := s.upstream.Do(ctx, http.MethodGet, s.cfg.IndexSourceURL, time.Time{})
 	if err != nil {
@@ -428,7 +440,7 @@ func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, err
 	if err != nil {
 		return nil, err
 	}
-	return BuildSnapshot(raw, s.cfg.AllowLoopbackUpstream)
+	return BuildSnapshotWithBase(raw, s.cfg.AllowLoopbackUpstream, s.cfg.PublicBaseURL)
 }
 
 func hasFreeDiskSpace(dir string, required int64) bool {

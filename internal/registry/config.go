@@ -42,10 +42,12 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 
 // Config is loaded from config.json via `--config`.
 type Config struct {
-	ListenAddr string `json:"listenAddr"`
-	DataDir    string `json:"dataDir"`
-	BlobsDir   string `json:"blobsDir,omitempty"`
-	StateDir   string `json:"stateDir,omitempty"`
+	ListenAddr    string `json:"listenAddr"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
+	DataDir       string `json:"dataDir"`
+	BlobsDir      string `json:"blobsDir,omitempty"`
+	AssetsDir     string `json:"assetsDir,omitempty"`
+	StateDir      string `json:"stateDir,omitempty"`
 
 	// Index & hot-blob sync
 	IndexSourceURL     string   `json:"indexSourceUrl"`
@@ -132,8 +134,12 @@ func (c *Config) Normalize() {
 	if c.DataDir == "" {
 		c.DataDir = "/srv/penguin"
 	}
+	c.PublicBaseURL = strings.TrimRight(strings.TrimSpace(c.PublicBaseURL), "/")
 	if c.BlobsDir == "" {
 		c.BlobsDir = filepath.Join(c.DataDir, "blob")
+	}
+	if c.AssetsDir == "" {
+		c.AssetsDir = filepath.Join(c.DataDir, "assets")
 	}
 	if c.StateDir == "" {
 		c.StateDir = filepath.Join(c.DataDir, "state")
@@ -149,6 +155,15 @@ func (c *Config) Normalize() {
 func (c Config) Validate() error {
 	if c.ListenAddr == "" {
 		return fmt.Errorf("listenAddr is required")
+	}
+	if c.PublicBaseURL != "" {
+		u, err := FetchableURL(c.PublicBaseURL, c.AllowLoopbackUpstream)
+		if err != nil {
+			return fmt.Errorf("invalid publicBaseUrl: %w", err)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("publicBaseUrl must not contain query or fragment")
+		}
 	}
 	if c.MaxIndexConcurrency < 1 || c.MaxHotConcurrency < 1 || c.MaxHotPerIP < 1 || c.MaxColdConcurrency < 1 || c.MaxColdPerIP < 1 {
 		return fmt.Errorf("concurrency limits must be >= 1")

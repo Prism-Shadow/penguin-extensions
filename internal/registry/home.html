@@ -446,7 +446,7 @@
             tdName.className = "col-name mono";
             if (r.key) {
               const a = document.createElement("a");
-              a.href = `/blob/${r.key}.tgz`;
+              a.href = `/blob/v1/sha512:${r.key}`;
               a.textContent = r.name;
               tdName.appendChild(a);
             } else {

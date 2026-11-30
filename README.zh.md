@@ -12,7 +12,8 @@ Pull Request 在 `index/` 下提交清单条目；CI 完成校验后构建静态
 | -------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | **概览首页**                     | <https://plugins.penguin.ooo/>                                                                 | 线上客观数据视图（`/index/v1/index.json` 体积、条目数、各包 `.tgz` 大小、占比与更新时间）。 |
 | **规范索引（`v1`）**             | <https://plugins.penguin.ooo/index/v1/index.json>                                              | 生产插件索引（`v1`，当前默认版本）。                                                        |
-| **Blob 加速**                    | `https://plugins.penguin.ooo/blob/<sha512-b64url>.tgz`                                         | 经 SHA-512 校验的内容寻址 `.tgz` 下载与白名单渠道加速（`/blob/gh/*`、`/blob/npm/*`）。      |
+| **展示资产**                     | `https://plugins.penguin.ooo/assets/<name>/<version>/{icon.svg,README.md}`                     | 仅从通过 SHA-512 校验的 tarball 中提取的 `icon.svg` 与 `README.md`。                        |
+| **Blob 服务（`v1`）**            | `https://plugins.penguin.ooo/blob/v1/sha512:<safeBase64>`                                      | 单一规范内容寻址包体端点（支持 HTTP `Range`，不设 `.tgz` 后缀别名以防 CDN 缓存分裂）。      |
 | **健康检查**                     | <https://plugins.penguin.ooo/healthz>                                                          | 服务健康状态、索引新鲜度与热缓存遥测（就绪探针见 `/readyz`）。                              |
 | **GitHub Pages（纯静态 `v1`）**  | <https://prism-shadow.github.io/penguin-harness-plugins/index/v1/index.json>                   | 纯静态 `v1` 镜像，直接验证零后端自托管可行性。                                              |
 | **GitHub Releases（`nightly`）** | <https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json> | 定时刷新的权威 Release 资产索引。                                                           |
