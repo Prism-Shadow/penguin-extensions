@@ -8,7 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +34,7 @@ func makeBlobFixture(payload []byte) (integrity, key string) {
 }
 
 func makeIndexJSON(entries []Entry) []byte {
-	b, err := json.Marshal(entries)
+	b, err := jsonv2.Marshal(entries)
 	if err != nil {
 		panic(err)
 	}
@@ -64,11 +64,8 @@ func TestConfigJSON_ValidateAndRejectUnknown(t *testing.T) {
 	if cfg.HotVersionsPerPkg != 3 || cfg.MaxHotPerIP != 4 || cfg.MaxIndexConcurrency != 12 {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
-	// Source-bound index path isolates distinct authorities.
-	cfg2 := cfg
-	cfg2.IndexSourceURL = "https://example.org/other/index.json"
-	if cfg.IndexFilePath() == cfg2.IndexFilePath() {
-		t.Fatalf("expected distinct source-scoped IndexFilePath, both=%s", cfg.IndexFilePath())
+	if cfg.StateDBPath() != filepath.Join(cfg.StateDir, "registry.db") {
+		t.Fatalf("unexpected StateDBPath=%s", cfg.StateDBPath())
 	}
 
 	badPath := filepath.Join(dir, "bad.json")
@@ -124,7 +121,7 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 1024*1024, 2, false); err == nil {
 		t.Fatal("expected maxEntries=2 to reject 3 rows during streaming")
 	}
-	// Byte cap enforced on reader AND Store.LoadFile.
+	// Byte cap enforced on reader AND Store.LoadFromDB.
 	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 64, 100, false); err == nil {
 		t.Fatal("expected maxBytes=64 to reject oversized index")
 	}
@@ -452,7 +449,13 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 	cfg.MinFreeDiskBytes = 1024
 	cfg.Normalize()
 
-	syncer := NewIndexSyncer(cfg, nil)
+	stateDB, err := OpenStateDB(cfg.StateDBPath())
+	if err != nil {
+		t.Fatalf("OpenStateDB: %v", err)
+	}
+	defer stateDB.Close()
+
+	syncer := NewIndexSyncer(cfg, stateDB, nil)
 	snap1, err := syncer.PublishIndex(context.Background())
 	if err != nil {
 		t.Fatalf("PublishIndex #1: %v", err)
@@ -493,12 +496,47 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 		t.Fatalf("expected warmed blob on disk: %v", err)
 	}
 
-	// Source-bound isolation: a config with a different IndexSourceURL MUST NOT load cfg's cached index.
-	otherCfg := cfg
-	otherCfg.IndexSourceURL = blobServer.URL + "/other-index.json"
+	// Source-bound SQLite isolation: same IndexSourceURL restores snapshot; different URL misses.
 	store := &Store{}
-	if _, err := store.LoadFile(otherCfg.IndexFilePath(), otherCfg.MaxIndexBytes, otherCfg.MaxIndexEntries, true); err == nil {
-		t.Fatal("expected different IndexSourceURL to have isolated cache file")
+	loaded, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, cfg.MaxIndexBytes, cfg.MaxIndexEntries, true)
+	if err != nil || len(loaded.Entries) != 1 {
+		t.Fatalf("expected LoadFromDB to restore matching source snapshot: err=%v", err)
+	}
+	if _, err := store.LoadFromDB(context.Background(), stateDB, blobServer.URL+"/other-index.json", cfg.MaxIndexBytes, cfg.MaxIndexEntries, true); err == nil {
+		t.Fatal("expected different IndexSourceURL to be isolated in sqlite")
+	}
+
+	// GC grace-period marks persist in SQLite (no ad-hoc gc-marked.json file).
+	_, orphanKey := makeBlobFixture([]byte("orphan-blob"))
+	orphanPath := filepath.Join(cfg.BlobsDir, orphanKey+".tgz")
+	if err := os.WriteFile(orphanPath, []byte("orphan-blob"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	syncer.cfg.GCGracePeriod = Duration(time.Hour)
+	syncer.now = func() time.Time { return now }
+	rep1, err := syncer.WarmAndGC(context.Background(), snap1)
+	if err != nil || rep1.GCDeleted != 0 {
+		t.Fatalf("first GC pass should only mark orphan: rep=%+v err=%v", rep1, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.StateDir, "gc-marked.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy gc-marked.json file created")
+	}
+	marks, err := stateDB.LoadGCMarks(context.Background())
+	if err != nil || marks[orphanKey].IsZero() {
+		t.Fatalf("expected orphan key marked in sqlite gc_marks: marks=%v err=%v", marks, err)
+	}
+	syncer.now = func() time.Time { return now.Add(2 * time.Hour) }
+	rep2, err := syncer.WarmAndGC(context.Background(), snap1)
+	if err != nil || rep2.GCDeleted != 1 {
+		t.Fatalf("second GC pass after grace period should delete orphan: rep=%+v err=%v", rep2, err)
+	}
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan blob deleted from disk")
+	}
+	marksAfter, err := stateDB.LoadGCMarks(context.Background())
+	if err != nil || len(marksAfter) != 0 {
+		t.Fatalf("expected gc_marks empty after deletion: marks=%v err=%v", marksAfter, err)
 	}
 }
 
@@ -598,7 +636,13 @@ func TestLandingSyncer_PreviousSymlink_SparseRejection_AndReadyCheck(t *testing.
 	cfg.LandingTarballURL = "file://" + tgz1Path
 	cfg.LandingSHA256URL = "file://" + sha1Path
 
-	syncer := NewLandingSyncer(cfg, nil)
+	stateDB, err := OpenStateDB(cfg.StateDBPath())
+	if err != nil {
+		t.Fatalf("OpenStateDB: %v", err)
+	}
+	defer stateDB.Close()
+
+	syncer := NewLandingSyncer(cfg, stateDB, nil)
 	if syncer.IsReady() {
 		t.Fatal("expected IsReady()=false before initial landing sync")
 	}
@@ -625,6 +669,29 @@ func TestLandingSyncer_PreviousSymlink_SparseRejection_AndReadyCheck(t *testing.
 	}
 	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "current", "assets", "app.cafebabe.js")); err != nil {
 		t.Fatalf("expected current symlink to serve v2 asset: %v", err)
+	}
+	// Completion state lives in SQLite, not in a .complete sidecar file.
+	if _, err := os.Stat(filepath.Join(cfg.LandingRoot, "releases", sha1, ".complete")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy .complete sidecar file in release dir")
+	}
+	if ok, err := stateDB.HasLandingRelease(context.Background(), sha2); err != nil || !ok {
+		t.Fatalf("expected sha2 recorded in sqlite landing_releases: ok=%v err=%v", ok, err)
+	}
+
+	// Release 3 with LandingKeepReleases=2 prunes Release 1 from both disk and SQLite.
+	tgz3, sha3 := buildTarGz(t, map[string]string{"index.html": "<h1>v3</h1>"}, false)
+	tgz3Path := filepath.Join(dir, "r3.tar.gz")
+	sha3Path := filepath.Join(dir, "r3.sha256")
+	_ = os.WriteFile(tgz3Path, tgz3, 0o644)
+	_ = os.WriteFile(sha3Path, []byte(sha3+"  r3.tar.gz\n"), 0o644)
+	syncer.cfg.LandingTarballURL = "file://" + tgz3Path
+	syncer.cfg.LandingSHA256URL = "file://" + sha3Path
+	rep3, err := syncer.Run(context.Background())
+	if err != nil || !rep3.Changed || rep3.Pruned != 1 {
+		t.Fatalf("release 3 failed or did not prune v1: rep=%+v err=%v", rep3, err)
+	}
+	if ok, err := stateDB.HasLandingRelease(context.Background(), sha1); err != nil || ok {
+		t.Fatalf("expected pruned release sha1 removed from sqlite: ok=%v err=%v", ok, err)
 	}
 
 	// PAX sparse entry MUST be rejected!

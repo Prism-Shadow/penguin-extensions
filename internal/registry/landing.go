@@ -27,23 +27,25 @@ type LandingSyncReport struct {
 
 // LandingSyncer pulls one immutable CI .tar.gz verified against a .sha256 sidecar,
 // extracts into content-addressed releases/<sha256>/ via os.OpenRoot with strict decompressed,
-// logical-file-size (anti-sparse-bomb), and entry-count bounds, fsyncs and marks `.complete`,
+// logical-file-size (anti-sparse-bomb), and entry-count bounds, fsyncs and records completion in SQLite,
 // updates `previous` -> old `current` (so Caddy `try_files` serves in-flight hashed assets
 // across swaps without transitive hardlinks), and atomically flips `current`.
 type LandingSyncer struct {
 	cfg      Config
+	state    *StateDB
 	upstream *UpstreamClient
 	logger   *slog.Logger
 	now      func() time.Time
 	mu       sync.Mutex
 }
 
-func NewLandingSyncer(cfg Config, logger *slog.Logger) *LandingSyncer {
+func NewLandingSyncer(cfg Config, state *StateDB, logger *slog.Logger) *LandingSyncer {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &LandingSyncer{
 		cfg:      cfg,
+		state:    state,
 		upstream: NewUpstreamClient(cfg),
 		logger:   logger,
 		now:      func() time.Time { return time.Now().UTC() },
@@ -60,12 +62,20 @@ func (s *LandingSyncer) IsReady() bool {
 		return true
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Join(s.cfg.LandingRoot, "current"))
-	return err == nil && isCompleteRelease(resolved)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return s.isCompleteRelease(ctx, resolved)
 }
 
 func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 	if !s.Enabled() {
 		return LandingSyncReport{}, errors.New("landing sync not configured")
+	}
+	if s.state == nil {
+		return LandingSyncReport{}, errors.New("state db is required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -93,13 +103,14 @@ func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 	previousLink := filepath.Join(s.cfg.LandingRoot, "previous")
 
 	if resolved, err := filepath.EvalSymlinks(currentLink); err == nil {
-		if wantReal, err := filepath.EvalSymlinks(target); err == nil && resolved == wantReal && isCompleteRelease(target) {
+		if wantReal, err := filepath.EvalSymlinks(target); err == nil && resolved == wantReal && s.isCompleteRelease(ctx, target) {
 			return LandingSyncReport{Changed: false, ReleaseID: wantSHA[:12]}, nil
 		}
 	}
 
-	if !isCompleteRelease(target) {
+	if !s.isCompleteRelease(ctx, target) {
 		_ = os.RemoveAll(target)
+		_ = s.state.DeleteLandingRelease(ctx, wantSHA)
 
 		needBytes := s.cfg.MinFreeDiskBytes + s.cfg.LandingMaxTarballBytes + s.cfg.LandingMaxExpandedBytes
 		if !hasFreeDiskSpace(releasesDir, needBytes) {
@@ -135,9 +146,6 @@ func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 			return LandingSyncReport{}, errors.New("refusing landing release: index.html missing or empty")
 		}
 		syncTreeDirs(siteDir)
-		if err := atomicPublishFile(filepath.Join(siteDir, ".complete"), []byte(wantSHA+"\n"), 0o644); err != nil {
-			return LandingSyncReport{}, err
-		}
 		if err := os.Chmod(siteDir, 0o755); err != nil {
 			return LandingSyncReport{}, err
 		}
@@ -145,12 +153,15 @@ func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 			return LandingSyncReport{}, err
 		}
 		syncDir(releasesDir)
+		if err := s.state.MarkLandingRelease(ctx, wantSHA, s.now()); err != nil {
+			return LandingSyncReport{}, fmt.Errorf("record landing release: %w", err)
+		}
 	}
 
 	// Preserve the immediately preceding release via `previous` symlink (when LandingKeepReleases >= 2)
 	// so Caddy can serve in-flight hashed assets across atomic swaps with bounded disk retention.
 	if s.cfg.LandingKeepReleases >= 2 {
-		if oldCurrent, err := filepath.EvalSymlinks(currentLink); err == nil && isCompleteRelease(oldCurrent) {
+		if oldCurrent, err := filepath.EvalSymlinks(currentLink); err == nil && s.isCompleteRelease(ctx, oldCurrent) {
 			if newReal, rerr := filepath.EvalSymlinks(target); rerr == nil && oldCurrent != newReal {
 				if err := atomicSwapSymlink(s.cfg.LandingRoot, previousLink, oldCurrent, s.now().UnixNano()); err != nil {
 					return LandingSyncReport{}, fmt.Errorf("update previous symlink: %w", err)
@@ -165,7 +176,7 @@ func (s *LandingSyncer) Run(ctx context.Context) (LandingSyncReport, error) {
 		return LandingSyncReport{}, err
 	}
 
-	pruned := s.prune(releasesDir, currentLink, previousLink)
+	pruned := s.prune(ctx, releasesDir, currentLink, previousLink)
 	releaseID := wantSHA[:12]
 	s.logger.Info("published landing release", "release", releaseID, "pruned", pruned)
 	return LandingSyncReport{Changed: true, ReleaseID: releaseID, Pruned: pruned}, nil
@@ -184,14 +195,15 @@ func atomicSwapSymlink(parentDir, linkPath, target string, nonce int64) error {
 	return nil
 }
 
-func isCompleteRelease(dir string) bool {
-	if info, err := os.Stat(filepath.Join(dir, ".complete")); err != nil || info.IsDir() {
+func (s *LandingSyncer) isCompleteRelease(ctx context.Context, dir string) bool {
+	if s.state == nil {
 		return false
 	}
 	if info, err := os.Stat(filepath.Join(dir, "index.html")); err != nil || info.IsDir() || info.Size() == 0 {
 		return false
 	}
-	return true
+	ok, err := s.state.HasLandingRelease(ctx, filepath.Base(dir))
+	return err == nil && ok
 }
 
 func syncTreeDirs(root string) {
@@ -208,8 +220,11 @@ func (s *LandingSyncer) downloadTarball(ctx context.Context, dst string) (string
 		body   io.ReadCloser
 		cancel context.CancelFunc
 	)
-	if strings.HasPrefix(s.cfg.LandingTarballURL, "file://") {
-		f, err := os.Open(strings.TrimPrefix(s.cfg.LandingTarballURL, "file://"))
+	if p, isFile, err := localFilePath(s.cfg.LandingTarballURL); isFile {
+		if err != nil {
+			return "", err
+		}
+		f, err := os.Open(p)
 		if err != nil {
 			return "", err
 		}
@@ -262,8 +277,11 @@ func (s *LandingSyncer) downloadTarball(ctx context.Context, dst string) (string
 func (s *LandingSyncer) fetchSHA256(ctx context.Context, rawURL string) (string, error) {
 	var raw []byte
 	var err error
-	if strings.HasPrefix(rawURL, "file://") {
-		raw, err = os.ReadFile(strings.TrimPrefix(rawURL, "file://"))
+	if p, isFile, ferr := localFilePath(rawURL); isFile {
+		if ferr != nil {
+			return "", ferr
+		}
+		raw, err = os.ReadFile(p)
 	} else {
 		resp, cancel, doErr := s.upstream.Do(ctx, http.MethodGet, rawURL, time.Time{})
 		if doErr != nil {
@@ -471,7 +489,7 @@ func unwrapSingleTopDir(siteDir string) error {
 	return os.Remove(sub)
 }
 
-func (s *LandingSyncer) prune(releasesDir, currentLink, previousLink string) int {
+func (s *LandingSyncer) prune(ctx context.Context, releasesDir, currentLink, previousLink string) int {
 	pinned := map[string]struct{}{}
 	if active, err := filepath.EvalSymlinks(currentLink); err == nil && active != "" {
 		pinned[active] = struct{}{}
@@ -512,6 +530,7 @@ func (s *LandingSyncer) prune(releasesDir, currentLink, previousLink string) int
 	pruned := 0
 	for _, o := range others[min(keepOthers, len(others)):] {
 		if os.RemoveAll(filepath.Join(releasesDir, o.name)) == nil {
+			_ = s.state.DeleteLandingRelease(ctx, o.name)
 			pruned++
 		}
 	}

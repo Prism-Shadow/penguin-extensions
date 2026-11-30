@@ -2,8 +2,10 @@ package registry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/sha512"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/jsontext"
@@ -11,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -261,25 +262,23 @@ func HotBlobPath(blobsDir, key string) (string, error) {
 	return filepath.Join(blobsDir, key+".tgz"), nil
 }
 
-// LoadFile streams a persisted source-bound index file with both maxBytes and maxEntries enforced.
-func (s *Store) LoadFile(path string, maxBytes int64, maxEntries int, allowLoopback bool) (*Snapshot, error) {
-	f, err := os.Open(path)
+// LoadFromDB loads a persisted source-scoped index snapshot from SQLite with maxBytes and maxEntries enforced.
+func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, maxBytes int64, maxEntries int, allowLoopback bool) (*Snapshot, error) {
+	raw, updatedAt, ok, err := db.LoadIndexSnapshot(ctx, sourceURL)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	if maxBytes > 0 && int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("cached index for %q exceeds max bytes (%d)", sourceURL, maxBytes)
+	}
+	snap, err := BuildSnapshotFromReader(bytes.NewReader(raw), maxBytes, maxEntries, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, fmt.Errorf("cached index %s exceeds max bytes (%d)", path, maxBytes)
-	}
-	snap, err := BuildSnapshotFromReader(f, maxBytes, maxEntries, allowLoopback)
-	if err != nil {
-		return nil, err
-	}
-	snap.UpdatedAt = info.ModTime().UTC()
+	snap.UpdatedAt = updatedAt
 	s.Set(snap)
 	return snap, nil
 }

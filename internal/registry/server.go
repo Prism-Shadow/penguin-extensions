@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -154,6 +154,24 @@ func FetchableURL(raw string, allowLoopback bool) (*url.URL, error) {
 		}
 	}
 	return nil, fmt.Errorf("refusing non-https upstream url %q", raw)
+}
+
+// localFilePath parses a file:// URL via net/url and returns its local filesystem path.
+func localFilePath(raw string) (string, bool, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if u.Scheme != "file" {
+		return "", false, nil
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", true, fmt.Errorf("unsupported remote file URL host %q", u.Host)
+	}
+	if u.Path == "" {
+		return "", true, fmt.Errorf("empty path in file URL %q", raw)
+	}
+	return u.Path, true, nil
 }
 
 // Do resolves redirects manually before headerDeadline (defaults to now+headerTimeout when zero).
@@ -350,6 +368,36 @@ func (l *AdaptiveLimiter) Stats() (activeCold, activeHot int, mode string) {
 	return l.activeCold, l.activeHot, mode
 }
 
+// SyncStatus carries typed background worker telemetry included in /healthz and /readyz.
+type SyncStatus struct {
+	LastIndexSyncAt    string `json:"lastIndexSyncAt,omitempty"`
+	LastIndexSyncOK    *bool  `json:"lastIndexSyncOk,omitempty"`
+	LastLandingSyncAt  string `json:"lastLandingSyncAt,omitempty"`
+	LastLandingSyncOK  *bool  `json:"lastLandingSyncOk,omitempty"`
+	LastLandingRelease string `json:"lastLandingRelease,omitempty"`
+}
+
+type healthResponse struct {
+	Status             string `json:"status"`
+	IndexLoaded        bool   `json:"indexLoaded"`
+	IndexFresh         bool   `json:"indexFresh"`
+	LandingEnabled     bool   `json:"landingEnabled"`
+	LandingReady       bool   `json:"landingReady"`
+	ColdActive         int    `json:"coldActive"`
+	HotActive          int    `json:"hotActive"`
+	ColdRateMode       string `json:"coldRateMode"`
+	HotBlobs           int64  `json:"hotBlobs"`
+	Entries            *int   `json:"entries,omitempty"`
+	AllowedURLs        *int   `json:"allowedUrls,omitempty"`
+	UniqueBlobs        *int   `json:"uniqueBlobs,omitempty"`
+	IndexAgeSec        *int   `json:"indexAgeSec,omitempty"`
+	LastIndexSyncAt    string `json:"lastIndexSyncAt,omitempty"`
+	LastIndexSyncOK    *bool  `json:"lastIndexSyncOk,omitempty"`
+	LastLandingSyncAt  string `json:"lastLandingSyncAt,omitempty"`
+	LastLandingSyncOK  *bool  `json:"lastLandingSyncOk,omitempty"`
+	LastLandingRelease string `json:"lastLandingRelease,omitempty"`
+}
+
 // Server serves /index/, /blob/, /healthz, and /readyz from a single consistent Snapshot.
 type Server struct {
 	cfg          Config
@@ -357,10 +405,11 @@ type Server struct {
 	upstream     *UpstreamClient
 	limiter      *AdaptiveLimiter
 	indexSem     chan struct{}
+	mux          *http.ServeMux
 	logger       *slog.Logger
 	bufPool      sync.Pool
 	hotBlobCount atomic.Int64
-	statusExtra  func() map[string]any
+	statusExtra  func() SyncStatus
 	landingReady func() bool
 }
 
@@ -368,21 +417,41 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		store:    store,
 		upstream: NewUpstreamClient(cfg),
 		limiter:  NewAdaptiveLimiter(cfg),
 		indexSem: make(chan struct{}, max(cfg.MaxIndexConcurrency, 1)),
+		mux:      http.NewServeMux(),
 		logger:   logger,
 		bufPool:  sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
 	}
+	// Go 1.22+ ServeMux "GET ..." matches GET and HEAD and returns 405 with Allow header for other methods.
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		s.writeHealth(w, http.StatusOK)
+	})
+	s.mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.freshSnapshot() == nil || !s.isLandingReady() {
+			s.writeHealth(w, http.StatusServiceUnavailable)
+			return
+		}
+		s.writeHealth(w, http.StatusOK)
+	})
+	s.mux.HandleFunc("GET /index", s.handleIndexRedirect)
+	s.mux.HandleFunc("GET /index/{$}", s.handleIndexRedirect)
+	s.mux.HandleFunc("GET /index/index.json", s.handleIndexJSON)
+	s.mux.HandleFunc("GET /blob/mirror", s.handleMirrorQuery)
+	s.mux.HandleFunc("GET /blob/gh/{rest...}", s.makePrefixMirror("https://github.com"))
+	s.mux.HandleFunc("GET /blob/npm/{rest...}", s.makePrefixMirror("https://registry.npmjs.org"))
+	s.mux.HandleFunc("GET /blob/{file}", s.handleBlobByKey)
+	return s
 }
 
-func (s *Server) SetStatusProvider(fn func() map[string]any) { s.statusExtra = fn }
-func (s *Server) SetLandingReadiness(fn func() bool)         { s.landingReady = fn }
-func (s *Server) SetHotBlobCount(n int)                      { s.hotBlobCount.Store(int64(n)) }
-func (s *Server) Limiter() *AdaptiveLimiter                  { return s.limiter }
+func (s *Server) SetStatusProvider(fn func() SyncStatus) { s.statusExtra = fn }
+func (s *Server) SetLandingReadiness(fn func() bool)     { s.landingReady = fn }
+func (s *Server) SetHotBlobCount(n int)                  { s.hotBlobCount.Store(int64(n)) }
+func (s *Server) Limiter() *AdaptiveLimiter              { return s.limiter }
 
 // freshSnapshot fails closed when no snapshot is loaded or when it exceeds IndexMaxAge.
 func (s *Server) freshSnapshot() *Snapshot {
@@ -412,75 +481,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request body not allowed", http.StatusRequestEntityTooLarge)
 		return
 	}
+	s.mux.ServeHTTP(w, r)
+}
 
-	p := r.URL.Path
-	switch {
-	case p == "/healthz":
-		s.writeHealth(w, http.StatusOK)
-	case p == "/readyz":
-		if s.freshSnapshot() == nil || !s.isLandingReady() {
-			s.writeHealth(w, http.StatusServiceUnavailable)
-			return
-		}
-		s.writeHealth(w, http.StatusOK)
-	case p == "/index" || p == "/index/":
-		http.Redirect(w, r, "/index/index.json", http.StatusFound)
-	case p == "/index/index.json":
-		s.handleIndexJSON(w, r)
-	case p == "/blob/mirror":
-		s.handleMirrorQuery(w, r)
-	case strings.HasPrefix(p, "/blob/gh/"):
-		s.servePrefixMirror(w, r, "/blob/gh/", "https://github.com/")
-	case strings.HasPrefix(p, "/blob/npm/"):
-		s.servePrefixMirror(w, r, "/blob/npm/", "https://registry.npmjs.org/")
-	case strings.HasPrefix(p, "/blob/"):
-		s.handleBlobByKey(w, r)
-	default:
-		http.NotFound(w, r)
-	}
+func (s *Server) handleIndexRedirect(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/index/index.json", http.StatusFound)
 }
 
 func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 	snap := s.store.Get()
 	fresh := s.freshSnapshot() != nil
 	activeCold, activeHot, mode := s.limiter.Stats()
-	out := map[string]any{
-		"status":         "ok",
-		"indexLoaded":    snap != nil,
-		"indexFresh":     fresh,
-		"landingEnabled": s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "" && s.cfg.LandingSyncInterval.Std() > 0,
-		"landingReady":   s.isLandingReady(),
-		"coldActive":     activeCold,
-		"hotActive":      activeHot,
-		"coldRateMode":   mode,
-		"hotBlobs":       s.hotBlobCount.Load(),
+	resp := healthResponse{
+		Status:         "ok",
+		IndexLoaded:    snap != nil,
+		IndexFresh:     fresh,
+		LandingEnabled: s.cfg.LandingTarballURL != "" && s.cfg.LandingSHA256URL != "" && s.cfg.LandingSyncInterval.Std() > 0,
+		LandingReady:   s.isLandingReady(),
+		ColdActive:     activeCold,
+		HotActive:      activeHot,
+		ColdRateMode:   mode,
+		HotBlobs:       s.hotBlobCount.Load(),
 	}
 	if status != http.StatusOK {
-		out["status"] = "not_ready"
+		resp.Status = "not_ready"
 	}
 	if snap != nil {
-		out["entries"] = len(snap.Entries)
-		out["allowedUrls"] = len(snap.ByURL)
-		out["uniqueBlobs"] = len(snap.ByKey)
-		out["indexAgeSec"] = int(time.Since(snap.UpdatedAt).Seconds())
+		entries := len(snap.Entries)
+		allowed := len(snap.ByURL)
+		unique := len(snap.ByKey)
+		age := int(time.Since(snap.UpdatedAt).Seconds())
+		resp.Entries = &entries
+		resp.AllowedURLs = &allowed
+		resp.UniqueBlobs = &unique
+		resp.IndexAgeSec = &age
 	}
 	if s.statusExtra != nil {
-		for k, v := range s.statusExtra() {
-			out[k] = v
-		}
+		extra := s.statusExtra()
+		resp.LastIndexSyncAt = extra.LastIndexSyncAt
+		resp.LastIndexSyncOK = extra.LastIndexSyncOK
+		resp.LastLandingSyncAt = extra.LastLandingSyncAt
+		resp.LastLandingSyncOK = extra.LastLandingSyncOK
+		resp.LastLandingRelease = extra.LastLandingRelease
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(out)
+	_ = jsonv2.MarshalWrite(w, resp)
 }
 
 func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	snap := s.freshSnapshot()
 	if snap == nil {
 		w.Header().Set("Retry-After", "10")
@@ -506,17 +556,23 @@ func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(dw, r, "index.json", snap.UpdatedAt, bytes.NewReader(snap.RawJSON))
 }
 
-func (s *Server) servePrefixMirror(w http.ResponseWriter, r *http.Request, prefix, targetBase string) {
-	rest := strings.TrimPrefix(r.URL.EscapedPath(), prefix)
-	if rest == "" {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+func (s *Server) makePrefixMirror(targetBase string) http.HandlerFunc {
+	base, err := url.Parse(targetBase)
+	if err != nil {
+		panic(err)
 	}
-	canonical := targetBase + rest
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		canonical += "?" + r.URL.RawQuery
+	return func(w http.ResponseWriter, r *http.Request) {
+		rest := r.PathValue("rest")
+		if rest == "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		target := *base
+		target.Path = "/" + rest
+		target.RawQuery = r.URL.RawQuery
+		target.ForceQuery = r.URL.ForceQuery
+		s.serveCanonicalURL(w, r, target.String())
 	}
-	s.serveCanonicalURL(w, r, canonical)
 }
 
 func (s *Server) handleMirrorQuery(w http.ResponseWriter, r *http.Request) {
@@ -529,11 +585,6 @@ func (s *Server) handleMirrorQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveCanonicalURL(w http.ResponseWriter, r *http.Request, canonical string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	snap := s.freshSnapshot()
 	if snap == nil {
 		w.Header().Set("Retry-After", "10")
@@ -550,18 +601,8 @@ func (s *Server) serveCanonicalURL(w http.ResponseWriter, r *http.Request, canon
 }
 
 func (s *Server) handleBlobByKey(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	name := strings.TrimPrefix(r.URL.Path, "/blob/")
-	if !strings.HasSuffix(name, ".tgz") {
-		http.NotFound(w, r)
-		return
-	}
-	key := strings.TrimSuffix(name, ".tgz")
-	if !blobKeyRe.MatchString(key) {
+	key, ok := strings.CutSuffix(r.PathValue("file"), ".tgz")
+	if !ok || !blobKeyRe.MatchString(key) {
 		http.NotFound(w, r)
 		return
 	}

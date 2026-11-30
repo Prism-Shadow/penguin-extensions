@@ -30,20 +30,23 @@ type syncTelemetry struct {
 	lastLandingSyncOK  bool
 }
 
-func (t *syncTelemetry) snapshot() map[string]any {
+func (t *syncTelemetry) snapshot() registry.SyncStatus {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	out := map[string]any{}
+	out := registry.SyncStatus{
+		LastLandingRelease: t.lastLandingRelease,
+	}
 	if !t.lastIndexSyncAt.IsZero() {
-		out["lastIndexSyncAt"] = t.lastIndexSyncAt.Format(time.RFC3339)
-		out["lastIndexSyncOk"] = t.lastIndexSyncOK
+		ts := t.lastIndexSyncAt.Format(time.RFC3339)
+		ok := t.lastIndexSyncOK
+		out.LastIndexSyncAt = ts
+		out.LastIndexSyncOK = &ok
 	}
 	if !t.lastLandingSyncAt.IsZero() {
-		out["lastLandingSyncAt"] = t.lastLandingSyncAt.Format(time.RFC3339)
-		out["lastLandingSyncOk"] = t.lastLandingSyncOK
-	}
-	if t.lastLandingRelease != "" {
-		out["lastLandingRelease"] = t.lastLandingRelease
+		ts := t.lastLandingSyncAt.Format(time.RFC3339)
+		ok := t.lastLandingSyncOK
+		out.LastLandingSyncAt = ts
+		out.LastLandingSyncOK = &ok
 	}
 	return out
 }
@@ -102,16 +105,22 @@ func runServe(args []string) error {
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	stateDB, err := registry.OpenStateDB(cfg.StateDBPath())
+	if err != nil {
+		return fmt.Errorf("open state db: %w", err)
+	}
+	defer stateDB.Close()
+
 	store := &registry.Store{}
 	tel := &syncTelemetry{}
 
-	if snap, err := store.LoadFile(cfg.IndexFilePath(), cfg.MaxIndexBytes, cfg.MaxIndexEntries, cfg.AllowLoopbackUpstream); err == nil {
-		logger.Info("loaded cached plugin index", "entries", len(snap.Entries), "allowedUrls", len(snap.ByURL))
+	if snap, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, cfg.MaxIndexBytes, cfg.MaxIndexEntries, cfg.AllowLoopbackUpstream); err == nil {
+		logger.Info("loaded cached plugin index from sqlite", "entries", len(snap.Entries), "allowedUrls", len(snap.ByURL))
 	} else {
-		logger.Info("no cached source-matched index.json on startup; waiting for initial background sync")
+		logger.Info("no cached source-matched index snapshot on startup; waiting for initial background sync")
 	}
 
-	landSyncer := registry.NewLandingSyncer(cfg, logger.With("worker", "landing-sync"))
+	landSyncer := registry.NewLandingSyncer(cfg, stateDB, logger.With("worker", "landing-sync"))
 	srv := registry.NewServer(cfg, store, logger)
 	srv.SetStatusProvider(tel.snapshot)
 	srv.SetLandingReadiness(landSyncer.IsReady)
@@ -128,7 +137,7 @@ func runServe(args []string) error {
 	var wg sync.WaitGroup
 
 	if interval := cfg.IndexSyncInterval.Std(); interval > 0 && cfg.IndexSourceURL != "" {
-		idxSyncer := registry.NewIndexSyncer(cfg, logger.With("worker", "index-sync"))
+		idxSyncer := registry.NewIndexSyncer(cfg, stateDB, logger.With("worker", "index-sync"))
 		warmTrigger := make(chan struct{}, 1)
 
 		wg.Add(1)

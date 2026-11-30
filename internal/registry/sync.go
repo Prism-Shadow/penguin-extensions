@@ -3,7 +3,6 @@ package registry
 import (
 	"context"
 	"crypto/sha512"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +34,7 @@ type IndexSyncReport struct {
 
 type IndexSyncer struct {
 	cfg      Config
+	state    *StateDB
 	upstream *UpstreamClient
 	logger   *slog.Logger
 	now      func() time.Time
@@ -42,12 +42,13 @@ type IndexSyncer struct {
 	warmMu   sync.Mutex
 }
 
-func NewIndexSyncer(cfg Config, logger *slog.Logger) *IndexSyncer {
+func NewIndexSyncer(cfg Config, state *StateDB, logger *slog.Logger) *IndexSyncer {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &IndexSyncer{
 		cfg:      cfg,
+		state:    state,
 		upstream: NewUpstreamClient(cfg),
 		logger:   logger,
 		now:      func() time.Time { return time.Now().UTC() },
@@ -55,20 +56,20 @@ func NewIndexSyncer(cfg Config, logger *slog.Logger) *IndexSyncer {
 }
 
 // PublishIndex streams, strictly validates (byte-limited + row-by-row), and durably persists
-// index.json scoped to IndexSourceURL, returning the new Snapshot independently of blob warming.
+// index.json into SQLite scoped to IndexSourceURL, returning the new Snapshot independently of blob warming.
 func (s *IndexSyncer) PublishIndex(ctx context.Context) (*Snapshot, error) {
+	if s.state == nil {
+		return nil, errors.New("state db is required")
+	}
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 
-	if err := os.MkdirAll(s.cfg.IndexDir, 0o755); err != nil {
-		return nil, err
-	}
 	snap, err := s.fetchAndBuildSnapshot(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("fetch index: %w", err)
 	}
-	if err := atomicPublishFile(s.cfg.IndexFilePath(), snap.RawJSON, 0o644); err != nil {
-		return nil, err
+	if err := s.state.SaveIndexSnapshot(ctx, s.cfg.IndexSourceURL, snap.RawJSON, snap.UpdatedAt); err != nil {
+		return nil, fmt.Errorf("save index snapshot: %w", err)
 	}
 	return snap, nil
 }
@@ -83,7 +84,10 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 		return rep, nil
 	}
 	rep.EntriesTotal = len(snap.Entries)
-	for _, dir := range []string{s.cfg.BlobsDir, filepath.Join(s.cfg.BlobsDir, ".tmp"), s.cfg.StateDir} {
+	if s.state == nil {
+		return rep, errors.New("state db is required")
+	}
+	for _, dir := range []string{s.cfg.BlobsDir, filepath.Join(s.cfg.BlobsDir, ".tmp")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return rep, err
 		}
@@ -96,7 +100,10 @@ func (s *IndexSyncer) WarmAndGC(ctx context.Context, snap *Snapshot) (IndexSyncR
 		desiredRank[d.key] = i
 	}
 
-	deleted, existing, usedBytes := s.gcAndEnforceBudget(desiredRank)
+	deleted, existing, usedBytes, err := s.gcAndEnforceBudget(ctx, desiredRank)
+	if err != nil {
+		return rep, err
+	}
 	rep.GCDeleted = deleted
 
 	for _, target := range desired {
@@ -277,7 +284,7 @@ func (s *IndexSyncer) downloadHotBlob(ctx context.Context, target hotTarget, use
 	return 0, dlFail, lastErr
 }
 
-func (s *IndexSyncer) gcAndEnforceBudget(desiredRank map[string]int) (deleted int, existing map[string]int64, usedBytes int64) {
+func (s *IndexSyncer) gcAndEnforceBudget(ctx context.Context, desiredRank map[string]int) (deleted int, existing map[string]int64, usedBytes int64, err error) {
 	now := s.now()
 	existing = map[string]int64{}
 
@@ -287,16 +294,15 @@ func (s *IndexSyncer) gcAndEnforceBudget(desiredRank map[string]int) (deleted in
 		}
 	}
 
-	markPath := filepath.Join(s.cfg.StateDir, "gc-marked.json")
-	marked := map[string]time.Time{}
-	if raw, err := os.ReadFile(markPath); err == nil {
-		_ = json.Unmarshal(raw, &marked)
+	marked, err := s.state.LoadGCMarks(ctx)
+	if err != nil {
+		return 0, existing, 0, fmt.Errorf("load gc marks: %w", err)
 	}
 	nextMarked := map[string]time.Time{}
 
 	des, err := os.ReadDir(s.cfg.BlobsDir)
 	if err != nil {
-		return 0, existing, 0
+		return 0, existing, 0, nil
 	}
 	for _, de := range des {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".tgz") {
@@ -362,15 +368,17 @@ func (s *IndexSyncer) gcAndEnforceBudget(desiredRank map[string]int) (deleted in
 		}
 	}
 
-	if raw, err := json.Marshal(nextMarked); err == nil {
-		_ = atomicPublishFile(markPath, raw, 0o644)
+	if err := s.state.ReplaceGCMarks(ctx, nextMarked); err != nil {
+		return deleted, existing, usedBytes, fmt.Errorf("save gc marks: %w", err)
 	}
-	return deleted, existing, usedBytes
+	return deleted, existing, usedBytes, nil
 }
 
 func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, error) {
-	if strings.HasPrefix(s.cfg.IndexSourceURL, "file://") {
-		p := strings.TrimPrefix(s.cfg.IndexSourceURL, "file://")
+	if p, isFile, err := localFilePath(s.cfg.IndexSourceURL); isFile {
+		if err != nil {
+			return nil, err
+		}
 		f, err := os.Open(p)
 		if err != nil {
 			return nil, err
@@ -432,23 +440,6 @@ func commitStagedFile(f *os.File, tmpPath, finalPath string, perm os.FileMode) e
 	}
 	syncDir(filepath.Dir(finalPath))
 	return nil
-}
-
-func atomicPublishFile(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return commitStagedFile(f, tmpPath, path, perm)
 }
 
 func syncDir(dir string) {

@@ -9,7 +9,7 @@ puller via a single `config.json`.
 - **Single authoritative publisher (decoupled from warming):** One background loop
   streams and strictly validates `index.json` (single-pass byte- and entry-bounded
   decoder rejecting duplicate/case-variant keys, supporting explicit empty `[]` deny-all
-  generations), persists it scoped to `indexSourceUrl`, and atomically swaps one
+  generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks and landing release state) scoped to `indexSourceUrl`, and atomically swaps one
   `Snapshot` serving both `/index/index.json` and `/blob/*` authorization. A separate
   goroutine warms hot blobs and runs GC so revocation polls are never blocked by blob
   downloads.
@@ -41,7 +41,7 @@ puller via a single `config.json`.
 
 ## Configuration (`--config config.json`)
 
-Unknown fields are rejected strictly (`DisallowUnknownFields`). Always run
+Unknown fields are rejected strictly (`encoding/json/v2` `RejectUnknownMembers`). Always run
 `penguin-registry check-config --config /path/to/config.json` before starting or
 upgrading the service.
 

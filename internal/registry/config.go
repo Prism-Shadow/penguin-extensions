@@ -1,8 +1,6 @@
 package registry
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"os"
@@ -46,7 +44,6 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 type Config struct {
 	ListenAddr string `json:"listenAddr"`
 	DataDir    string `json:"dataDir"`
-	IndexDir   string `json:"indexDir,omitempty"`
 	BlobsDir   string `json:"blobsDir,omitempty"`
 	StateDir   string `json:"stateDir,omitempty"`
 
@@ -148,9 +145,6 @@ func (c *Config) Normalize() {
 	if c.DataDir == "" {
 		c.DataDir = "/srv/penguin"
 	}
-	if c.IndexDir == "" {
-		c.IndexDir = filepath.Join(c.DataDir, "index", "current")
-	}
 	if c.BlobsDir == "" {
 		c.BlobsDir = filepath.Join(c.DataDir, "blob")
 	}
@@ -202,13 +196,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// IndexFilePath scopes the persisted snapshot file to the configured IndexSourceURL so
-// switching authorities (or rolling back a failed deploy with a different source) can never
-// load another authority's cached allowlist.
-func (c Config) IndexFilePath() string {
-	if c.IndexSourceURL == "" {
-		return filepath.Join(c.IndexDir, "index.json")
-	}
-	sum := sha256.Sum256([]byte(c.IndexSourceURL))
-	return filepath.Join(c.IndexDir, "index-"+hex.EncodeToString(sum[:8])+".json")
+// StateDBPath returns the SQLite database path for all persistent runtime state.
+func (c Config) StateDBPath() string {
+	return filepath.Join(c.StateDir, "registry.db")
 }
