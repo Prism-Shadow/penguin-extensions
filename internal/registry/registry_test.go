@@ -87,14 +87,29 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 
 	integ, _ := makeBlobFixture([]byte("hello"))
 
-	// Reject duplicate or case-variant fields (prevents parser-vs-reader divergence).
-	dupCase := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}],"Channels":[{"kind":"github","url":"https://github.com/evil/repo/x.tgz"}]}]`, integ)
-	if _, err := BuildSnapshot([]byte(dupCase), 100, false); err == nil {
-		t.Fatal("expected duplicate/case-variant Channels field to be rejected")
+	// encoding/json/v2: exact-case matching never lets "Channels"/"URL" override "channels"/"url",
+	// rejects wrong-case-only required fields, and rejects duplicate keys by default.
+	extraCase := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz","URL":"https://github.com/evil/x.tgz"}],"Channels":[{"kind":"github","url":"https://github.com/evil/repo/x.tgz"}]}]`, integ)
+	snapExact, err := BuildSnapshot([]byte(extraCase), 100, false)
+	if err != nil {
+		t.Fatalf("expected json/v2 to ignore unknown case-variant fields: %v", err)
 	}
-	dupChanField := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz","URL":"https://github.com/evil/x.tgz"}]}]`, integ)
-	if _, err := BuildSnapshot([]byte(dupChanField), 100, false); err == nil {
-		t.Fatal("expected duplicate/case-variant nested channel field to be rejected")
+	if _, ok := snapExact.ByURL["https://github.com/evil/repo/x.tgz"]; ok {
+		t.Fatal("case-variant Channels field must NEVER be authorized")
+	}
+	if _, ok := snapExact.ByURL["https://github.com/evil/x.tgz"]; ok {
+		t.Fatal("case-variant nested URL field must NEVER be authorized")
+	}
+	if _, ok := snapExact.ByURL["https://github.com/a/b/c.tgz"]; !ok {
+		t.Fatal("exact lowercase channel URL must be authorized")
+	}
+	wrongCaseOnly := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","Channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}]`, integ)
+	if _, err := BuildSnapshot([]byte(wrongCaseOnly), 100, false); err == nil {
+		t.Fatal("expected wrong-case-only Channels field to be rejected")
+	}
+	dupExact := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}],"channels":[{"kind":"github","url":"https://github.com/evil/x.tgz"}]}]`, integ)
+	if _, err := BuildSnapshot([]byte(dupExact), 100, false); err == nil {
+		t.Fatal("expected duplicate exact channels key to be rejected by json/v2")
 	}
 
 	// Null / empty author elements rejected.

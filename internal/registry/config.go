@@ -3,7 +3,7 @@ package registry
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +18,7 @@ func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 func (d *Duration) UnmarshalJSON(b []byte) error {
 	var s string
-	if err := json.Unmarshal(b, &s); err == nil {
+	if err := jsonv2.Unmarshal(b, &s); err == nil {
 		if strings.TrimSpace(s) == "" || s == "0" {
 			*d = 0
 			return nil
@@ -31,7 +31,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	var ns int64
-	if err := json.Unmarshal(b, &ns); err == nil {
+	if err := jsonv2.Unmarshal(b, &ns); err == nil {
 		*d = Duration(time.Duration(ns))
 		return nil
 	}
@@ -39,7 +39,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 }
 
 func (d Duration) MarshalJSON() ([]byte, error) {
-	return json.Marshal(time.Duration(d).String())
+	return jsonv2.Marshal(time.Duration(d).String())
 }
 
 // Config is loaded from config.json via `--config`.
@@ -133,9 +133,7 @@ func LoadConfig(path string) (Config, error) {
 		if err != nil {
 			return cfg, fmt.Errorf("read config %s: %w", path, err)
 		}
-		dec := json.NewDecoder(strings.NewReader(string(raw)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&cfg); err != nil {
+		if err := jsonv2.Unmarshal(raw, &cfg, jsonv2.RejectUnknownMembers(true)); err != nil {
 			return cfg, fmt.Errorf("parse config %s: %w", path, err)
 		}
 	}

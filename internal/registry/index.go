@@ -6,7 +6,8 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -89,16 +90,14 @@ func CompareSemver(a, b string) int {
 	return semver.Compare("v"+strings.TrimPrefix(a, "v"), "v"+strings.TrimPrefix(b, "v"))
 }
 
-// BuildSnapshot validates bytes in-memory using the exact single-pass streaming decoder.
+// BuildSnapshot validates bytes in-memory using Go's stdlib encoding/json/v2 streaming decoder.
 func BuildSnapshot(data []byte, maxEntries int, allowLoopback bool) (*Snapshot, error) {
 	return BuildSnapshotFromReader(bytes.NewReader(data), int64(len(data)), maxEntries, allowLoopback)
 }
 
-// BuildSnapshotFromReader parses index.json in ONE byte-limited, row-by-row streaming pass:
-//   - Enforces maxBytes BEFORE buffering the document.
-//   - Enforces maxEntries BEFORE decoding/allocating the next row (prevents OOM amplification).
-//   - Rejects duplicate and case-variant JSON keys on every entry and nested channel object so
-//     our allowlist interpretation is guaranteed identical to exact-key harness readers.
+// BuildSnapshotFromReader streams index.json row-by-row via Go stdlib encoding/json/v2:
+//   - Case-sensitive exact field matching and duplicate-key rejection by default (RFC 8259).
+//   - Enforces maxBytes before buffering and maxEntries before decoding each row.
 //   - Accepts an explicit empty JSON array `[]` as a valid deny-all generation.
 func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowLoopback bool) (*Snapshot, error) {
 	var limited *io.LimitedReader
@@ -108,13 +107,13 @@ func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowL
 		src = limited
 	}
 	var rawBuf bytes.Buffer
-	dec := json.NewDecoder(io.TeeReader(src, &rawBuf))
+	dec := jsontext.NewDecoder(io.TeeReader(src, &rawBuf))
 
-	tok, err := dec.Token()
+	tok, err := dec.ReadToken()
 	if err != nil {
 		return nil, fmt.Errorf("decode index.json: %w", err)
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '[' {
+	if tok.Kind() != '[' {
 		return nil, errors.New("index.json must be a JSON array")
 	}
 
@@ -123,15 +122,15 @@ func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowL
 	byKey := make(map[string]AllowedBlob)
 	keyChannelSeen := make(map[string]map[string]struct{})
 
-	for idx := 0; dec.More(); idx++ {
+	for idx := 0; dec.PeekKind() != ']'; idx++ {
 		if maxEntries > 0 && idx >= maxEntries {
 			return nil, fmt.Errorf("index.json exceeds max entries (%d)", maxEntries)
 		}
 		if limited != nil && limited.N == 0 {
 			return nil, fmt.Errorf("index.json exceeds max bytes (%d)", maxBytes)
 		}
-		e, err := decodeStrictEntry(dec)
-		if err != nil {
+		var e Entry
+		if err := jsonv2.UnmarshalDecode(dec, &e); err != nil {
 			return nil, fmt.Errorf("entry[%d]: %w", idx, err)
 		}
 		if err := validateAndIndexEntry(idx, e, allowLoopback, byURL, byKey, keyChannelSeen); err != nil {
@@ -140,15 +139,10 @@ func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowL
 		entries = append(entries, e)
 	}
 
-	tok, err = dec.Token()
-	if err != nil {
+	if _, err := dec.ReadToken(); err != nil {
 		return nil, fmt.Errorf("decode index.json closing bracket: %w", err)
 	}
-	if d, ok := tok.(json.Delim); !ok || d != ']' {
-		return nil, errors.New("index.json missing closing ']'")
-	}
-	// Drain any remaining whitespace (and reject trailing tokens or oversized trailing bytes).
-	if _, err := dec.Token(); err != io.EOF {
+	if _, err := dec.ReadToken(); err != io.EOF {
 		return nil, errors.New("index.json contains trailing data after array")
 	}
 	_, _ = io.Copy(io.Discard, io.TeeReader(src, &rawBuf))
@@ -168,175 +162,6 @@ func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowL
 		ByKey:     byKey,
 		UpdatedAt: time.Now().UTC(),
 	}, nil
-}
-
-func decodeStrictEntry(dec *json.Decoder) (Entry, error) {
-	var e Entry
-	tok, err := dec.Token()
-	if err != nil {
-		return e, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return e, errors.New("expected JSON object")
-	}
-
-	seenLower := make(map[string]struct{}, 12)
-	var hasName, hasVer, hasDesc, hasAuthors, hasLic, hasInteg, hasChannels bool
-
-	for dec.More() {
-		ktok, err := dec.Token()
-		if err != nil {
-			return e, err
-		}
-		key, ok := ktok.(string)
-		if !ok {
-			return e, errors.New("expected object key string")
-		}
-		lower := strings.ToLower(key)
-		if _, dup := seenLower[lower]; dup {
-			return e, fmt.Errorf("duplicate or case-variant field %q", key)
-		}
-		seenLower[lower] = struct{}{}
-
-		switch key {
-		case "name":
-			if err := dec.Decode(&e.Name); err != nil {
-				return e, fmt.Errorf("field name: %w", err)
-			}
-			hasName = true
-		case "version":
-			if err := dec.Decode(&e.Version); err != nil {
-				return e, fmt.Errorf("field version: %w", err)
-			}
-			hasVer = true
-		case "description":
-			if err := dec.Decode(&e.Description); err != nil {
-				return e, fmt.Errorf("field description: %w", err)
-			}
-			hasDesc = true
-		case "authors":
-			if err := dec.Decode(&e.Authors); err != nil {
-				return e, fmt.Errorf("field authors: %w", err)
-			}
-			hasAuthors = true
-		case "license":
-			if err := dec.Decode(&e.License); err != nil {
-				return e, fmt.Errorf("field license: %w", err)
-			}
-			hasLic = true
-		case "integrity":
-			if err := dec.Decode(&e.Integrity); err != nil {
-				return e, fmt.Errorf("field integrity: %w", err)
-			}
-			hasInteg = true
-		case "channels":
-			chs, err := decodeStrictChannels(dec)
-			if err != nil {
-				return e, fmt.Errorf("field channels: %w", err)
-			}
-			e.Channels = chs
-			hasChannels = true
-		default:
-			var skip json.RawMessage
-			if err := dec.Decode(&skip); err != nil {
-				return e, fmt.Errorf("field %q: %w", key, err)
-			}
-		}
-	}
-
-	tok, err = dec.Token()
-	if err != nil {
-		return e, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '}' {
-		return e, errors.New("missing closing '}'")
-	}
-	if !(hasName && hasVer && hasDesc && hasAuthors && hasLic && hasInteg && hasChannels) {
-		return e, errors.New("missing one or more required exact lowercase fields")
-	}
-	return e, nil
-}
-
-func decodeStrictChannels(dec *json.Decoder) ([]Channel, error) {
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '[' {
-		return nil, errors.New("expected array")
-	}
-	var out []Channel
-	for dec.More() {
-		ch, err := decodeStrictChannel(dec)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ch)
-	}
-	tok, err = dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != ']' {
-		return nil, errors.New("missing closing ']'")
-	}
-	return out, nil
-}
-
-func decodeStrictChannel(dec *json.Decoder) (Channel, error) {
-	var ch Channel
-	tok, err := dec.Token()
-	if err != nil {
-		return ch, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return ch, errors.New("expected channel object")
-	}
-	seenLower := make(map[string]struct{}, 4)
-	var hasKind, hasURL bool
-	for dec.More() {
-		ktok, err := dec.Token()
-		if err != nil {
-			return ch, err
-		}
-		key, ok := ktok.(string)
-		if !ok {
-			return ch, errors.New("expected channel key string")
-		}
-		lower := strings.ToLower(key)
-		if _, dup := seenLower[lower]; dup {
-			return ch, fmt.Errorf("duplicate or case-variant channel field %q", key)
-		}
-		seenLower[lower] = struct{}{}
-		switch key {
-		case "kind":
-			if err := dec.Decode(&ch.Kind); err != nil {
-				return ch, err
-			}
-			hasKind = true
-		case "url":
-			if err := dec.Decode(&ch.URL); err != nil {
-				return ch, err
-			}
-			hasURL = true
-		default:
-			var skip json.RawMessage
-			if err := dec.Decode(&skip); err != nil {
-				return ch, err
-			}
-		}
-	}
-	tok, err = dec.Token()
-	if err != nil {
-		return ch, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '}' {
-		return ch, errors.New("missing channel closing '}'")
-	}
-	if !hasKind || !hasURL {
-		return ch, errors.New("channel missing exact lowercase kind or url")
-	}
-	return ch, nil
 }
 
 func validateAndIndexEntry(
