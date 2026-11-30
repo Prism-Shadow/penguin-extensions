@@ -56,7 +56,7 @@ func NewIndexSyncer(cfg Config, state *StateDB, logger *slog.Logger) *IndexSynce
 	}
 }
 
-// PublishIndex streams, strictly validates (byte-limited + row-by-row), and durably persists
+// PublishIndex fetches, validates, and durably persists
 // index.json into SQLite scoped to IndexSourceURL, returning the new Snapshot independently of blob warming.
 func (s *IndexSyncer) PublishIndex(ctx context.Context) (*Snapshot, error) {
 	if s.state == nil {
@@ -407,17 +407,11 @@ func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, err
 		if err != nil {
 			return nil, err
 		}
-		f, err := os.Open(p)
+		raw, err := os.ReadFile(p)
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
-		if s.cfg.MaxIndexBytes > 0 {
-			if info, serr := f.Stat(); serr == nil && info.Size() > s.cfg.MaxIndexBytes {
-				return nil, fmt.Errorf("index size %d exceeds max %d", info.Size(), s.cfg.MaxIndexBytes)
-			}
-		}
-		return BuildSnapshotFromReader(f, s.cfg.MaxIndexBytes, s.cfg.MaxIndexEntries, s.cfg.AllowLoopbackUpstream)
+		return BuildSnapshot(raw, s.cfg.AllowLoopbackUpstream)
 	}
 	resp, cancel, err := s.upstream.Do(ctx, http.MethodGet, s.cfg.IndexSourceURL, time.Time{})
 	if err != nil {
@@ -430,10 +424,11 @@ func (s *IndexSyncer) fetchAndBuildSnapshot(ctx context.Context) (*Snapshot, err
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if s.cfg.MaxIndexBytes > 0 && resp.ContentLength > s.cfg.MaxIndexBytes {
-		return nil, fmt.Errorf("index size %d exceeds max %d", resp.ContentLength, s.cfg.MaxIndexBytes)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
 	}
-	return BuildSnapshotFromReader(resp.Body, s.cfg.MaxIndexBytes, s.cfg.MaxIndexEntries, s.cfg.AllowLoopbackUpstream)
+	return BuildSnapshot(raw, s.cfg.AllowLoopbackUpstream)
 }
 
 func hasFreeDiskSpace(dir string, required int64) bool {

@@ -8,11 +8,9 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -91,70 +89,28 @@ func CompareSemver(a, b string) int {
 	return semver.Compare("v"+strings.TrimPrefix(a, "v"), "v"+strings.TrimPrefix(b, "v"))
 }
 
-// BuildSnapshot validates bytes in-memory using Go's stdlib encoding/json/v2 streaming decoder.
-func BuildSnapshot(data []byte, maxEntries int, allowLoopback bool) (*Snapshot, error) {
-	return BuildSnapshotFromReader(bytes.NewReader(data), int64(len(data)), maxEntries, allowLoopback)
-}
-
-// BuildSnapshotFromReader streams index.json row-by-row via Go stdlib encoding/json/v2:
-//   - Case-sensitive exact field matching and duplicate-key rejection by default (RFC 8259).
-//   - Enforces maxBytes before buffering and maxEntries before decoding each row.
-//   - Accepts an explicit empty JSON array `[]` as a valid deny-all generation.
-func BuildSnapshotFromReader(r io.Reader, maxBytes int64, maxEntries int, allowLoopback bool) (*Snapshot, error) {
-	var limited *io.LimitedReader
-	src := r
-	if maxBytes > 0 {
-		limited = &io.LimitedReader{R: r, N: maxBytes + 1}
-		src = limited
-	}
-	var rawBuf bytes.Buffer
-	dec := jsontext.NewDecoder(io.TeeReader(src, &rawBuf))
-
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return nil, fmt.Errorf("decode index.json: %w", err)
-	}
-	if tok.Kind() != '[' {
+// BuildSnapshot parses and validates index.json via Go's stdlib encoding/json/v2.
+func BuildSnapshot(raw []byte, allowLoopback bool) (*Snapshot, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, errors.New("index.json must be a JSON array")
 	}
-
 	var entries []Entry
-	byURL := make(map[string]AllowedBlob)
-	byKey := make(map[string]AllowedBlob)
-	keyChannelSeen := make(map[string]map[string]struct{})
+	if err := jsonv2.Unmarshal(raw, &entries); err != nil {
+		return nil, fmt.Errorf("parse index.json: %w", err)
+	}
 
-	for idx := 0; dec.PeekKind() != ']'; idx++ {
-		if maxEntries > 0 && idx >= maxEntries {
-			return nil, fmt.Errorf("index.json exceeds max entries (%d)", maxEntries)
-		}
-		if limited != nil && limited.N == 0 {
-			return nil, fmt.Errorf("index.json exceeds max bytes (%d)", maxBytes)
-		}
-		var e Entry
-		if err := jsonv2.UnmarshalDecode(dec, &e); err != nil {
-			return nil, fmt.Errorf("entry[%d]: %w", idx, err)
-		}
-		if err := validateAndIndexEntry(idx, e, allowLoopback, byURL, byKey, keyChannelSeen); err != nil {
+	byURL := make(map[string]AllowedBlob, len(entries))
+	byKey := make(map[string]AllowedBlob, len(entries))
+	keyChannelSeen := make(map[string]map[string]struct{}, len(entries))
+	for i, e := range entries {
+		if err := validateAndIndexEntry(i, e, allowLoopback, byURL, byKey, keyChannelSeen); err != nil {
 			return nil, err
 		}
-		entries = append(entries, e)
 	}
 
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, fmt.Errorf("decode index.json closing bracket: %w", err)
-	}
-	if _, err := dec.ReadToken(); err != io.EOF {
-		return nil, errors.New("index.json contains trailing data after array")
-	}
-	_, _ = io.Copy(io.Discard, io.TeeReader(src, &rawBuf))
-	if maxBytes > 0 && int64(rawBuf.Len()) > maxBytes {
-		return nil, fmt.Errorf("index.json exceeds max bytes (%d)", maxBytes)
-	}
-
-	rawCopy := make([]byte, rawBuf.Len())
-	copy(rawCopy, rawBuf.Bytes())
+	rawCopy := bytes.Clone(raw)
 	sum := sha256.Sum256(rawCopy)
-
 	return &Snapshot{
 		RawJSON:   rawCopy,
 		ETag:      `"` + hex.EncodeToString(sum[:16]) + `"`,
@@ -269,8 +225,8 @@ func HotBlobPath(blobsDir, key string) (string, error) {
 	return filepath.Join(blobsDir, hex.EncodeToString(prefix[:1]), hex.EncodeToString(prefix[1:2]), key+".tgz"), nil
 }
 
-// LoadFromDB loads a persisted source-scoped index snapshot from SQLite with maxBytes and maxEntries enforced.
-func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, maxBytes int64, maxEntries int, allowLoopback bool) (*Snapshot, error) {
+// LoadFromDB loads a persisted source-scoped index snapshot from SQLite.
+func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, allowLoopback bool) (*Snapshot, error) {
 	raw, updatedAt, ok, err := db.LoadIndexSnapshot(ctx, sourceURL)
 	if err != nil {
 		return nil, err
@@ -278,10 +234,7 @@ func (s *Store) LoadFromDB(ctx context.Context, db *StateDB, sourceURL string, m
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
-	if maxBytes > 0 && int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("cached index for %q exceeds max bytes (%d)", sourceURL, maxBytes)
-	}
-	snap, err := BuildSnapshotFromReader(bytes.NewReader(raw), maxBytes, maxEntries, allowLoopback)
+	snap, err := BuildSnapshot(raw, allowLoopback)
 	if err != nil {
 		return nil, err
 	}

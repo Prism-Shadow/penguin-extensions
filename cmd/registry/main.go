@@ -114,7 +114,7 @@ func runServe(args []string) error {
 	store := &registry.Store{}
 	tel := &syncTelemetry{}
 
-	if snap, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, cfg.MaxIndexBytes, cfg.MaxIndexEntries, cfg.AllowLoopbackUpstream); err == nil {
+	if snap, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, cfg.AllowLoopbackUpstream); err == nil {
 		logger.Info("loaded cached plugin index from sqlite", "entries", len(snap.Entries), "allowedUrls", len(snap.ByURL))
 	} else {
 		logger.Info("no cached source-matched index snapshot on startup; waiting for initial background sync")

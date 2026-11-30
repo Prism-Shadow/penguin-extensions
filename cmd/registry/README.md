@@ -7,9 +7,8 @@ puller via a single `config.json`.
 ## Architecture & Guarantees
 
 - **Single authoritative publisher (decoupled from warming):** One background loop
-  streams and strictly validates `index.json` (single-pass byte- and entry-bounded
-  decoder rejecting duplicate/case-variant keys, supporting explicit empty `[]` deny-all
-  generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks and landing release state) scoped to `indexSourceUrl`, and atomically swaps one
+  fetches and validates `index.json` (`encoding/json/v2`, rejecting duplicate/case-variant
+  keys, supporting explicit empty `[]` deny-all generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks and landing release state) scoped to `indexSourceUrl`, and atomically swaps one
   `Snapshot` serving both `/index/index.json` and `/blob/*` authorization. A separate
   goroutine warms hot blobs and runs GC so revocation polls are never blocked by blob
   downloads.
@@ -52,8 +51,6 @@ upgrading the service.
   "indexSourceUrl": "https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json",
   "indexSyncInterval": "10m",
   "indexMaxAge": "2h",
-  "maxIndexBytes": 8388608,
-  "maxIndexEntries": 10000,
   "hotVersionsPerPkg": 2,
   "hotMaxFileBytes": 134217728,
   "hotDiskBudgetBytes": 12884901888,

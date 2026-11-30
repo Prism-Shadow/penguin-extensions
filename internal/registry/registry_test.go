@@ -77,7 +77,7 @@ func TestConfigJSON_ValidateAndRejectUnknown(t *testing.T) {
 
 func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 	// Explicit empty [] is valid deny-all generation.
-	snapEmpty, err := BuildSnapshot([]byte(`[]`), 100, false)
+	snapEmpty, err := BuildSnapshot([]byte(`[]`), false)
 	if err != nil || len(snapEmpty.Entries) != 0 || len(snapEmpty.ByKey) != 0 {
 		t.Fatalf("empty [] must build valid deny-all snapshot: err=%v", err)
 	}
@@ -87,7 +87,7 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 	// encoding/json/v2: exact-case matching never lets "Channels"/"URL" override "channels"/"url",
 	// rejects wrong-case-only required fields, and rejects duplicate keys by default.
 	extraCase := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz","URL":"https://github.com/evil/x.tgz"}],"Channels":[{"kind":"github","url":"https://github.com/evil/repo/x.tgz"}]}]`, integ)
-	snapExact, err := BuildSnapshot([]byte(extraCase), 100, false)
+	snapExact, err := BuildSnapshot([]byte(extraCase), false)
 	if err != nil {
 		t.Fatalf("expected json/v2 to ignore unknown case-variant fields: %v", err)
 	}
@@ -101,29 +101,18 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 		t.Fatal("exact lowercase channel URL must be authorized")
 	}
 	wrongCaseOnly := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","Channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}]`, integ)
-	if _, err := BuildSnapshot([]byte(wrongCaseOnly), 100, false); err == nil {
+	if _, err := BuildSnapshot([]byte(wrongCaseOnly), false); err == nil {
 		t.Fatal("expected wrong-case-only Channels field to be rejected")
 	}
 	dupExact := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}],"channels":[{"kind":"github","url":"https://github.com/evil/x.tgz"}]}]`, integ)
-	if _, err := BuildSnapshot([]byte(dupExact), 100, false); err == nil {
+	if _, err := BuildSnapshot([]byte(dupExact), false); err == nil {
 		t.Fatal("expected duplicate exact channels key to be rejected by json/v2")
 	}
 
 	// Null / empty author elements rejected.
 	nullAuthor := fmt.Sprintf(`[{"name":"a","version":"1.0.0","description":"d","authors":[null],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}]`, integ)
-	if _, err := BuildSnapshot([]byte(nullAuthor), 100, false); err == nil {
+	if _, err := BuildSnapshot([]byte(nullAuthor), false); err == nil {
 		t.Fatal("expected null author entry to be rejected")
-	}
-
-	// Row-by-row maxEntries limit enforced while streaming.
-	row := fmt.Sprintf(`{"name":"a","version":"1.0.0","description":"d","authors":["x"],"license":"MIT","integrity":"%s","channels":[{"kind":"github","url":"https://github.com/a/b/c.tgz"}]}`, integ)
-	threeRows := "[" + row + "," + row + "," + row + "]"
-	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 1024*1024, 2, false); err == nil {
-		t.Fatal("expected maxEntries=2 to reject 3 rows during streaming")
-	}
-	// Byte cap enforced on reader AND Store.LoadFromDB.
-	if _, err := BuildSnapshotFromReader(strings.NewReader(threeRows), 64, 100, false); err == nil {
-		t.Fatal("expected maxBytes=64 to reject oversized index")
 	}
 
 	// Conflicting digests for the same URL rejected.
@@ -132,7 +121,7 @@ func TestIndex_StrictStreaming_Duplicates_Limits_AndSSRFIP(t *testing.T) {
 		{Name: "a", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integ, Channels: []Channel{{Kind: "github", URL: "https://github.com/a/b/same.tgz"}}},
 		{Name: "b", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integ2, Channels: []Channel{{Kind: "github", URL: "https://github.com/a/b/same.tgz"}}},
 	})
-	if _, err := BuildSnapshot(conflict, 100, false); err == nil {
+	if _, err := BuildSnapshot(conflict, false); err == nil {
 		t.Fatal("expected conflicting digests for same URL to be rejected")
 	}
 
@@ -192,7 +181,7 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 	snap1, err := BuildSnapshot(makeIndexJSON([]Entry{
 		{Name: "pkg", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integA, Channels: []Channel{{Kind: "github", URL: aliasURL}}},
 		{Name: "cold", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integCold, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/cold.tgz"}}},
-	}), 100, true)
+	}), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +213,7 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 	snap2, err := BuildSnapshot(makeIndexJSON([]Entry{
 		{Name: "pkg", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integB, Channels: []Channel{{Kind: "github", URL: aliasURL}}},
 		{Name: "cold", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integCold, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/cold.tgz"}}},
-	}), 100, true)
+	}), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +362,7 @@ func TestServer_ColdStartupCoversFirstByte_AndMidBodyStallCancels(t *testing.T) 
 			Integrity: integMid,
 			Channels:  []Channel{{Kind: "mirror", URL: upMidStall.URL + "/mid.tgz"}},
 		},
-	}), 100, true)
+	}), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,11 +501,11 @@ func TestIndexSyncer_ConcurrentDecoupledPublishAndWarm_AndSourceIsolation(t *tes
 
 	// Source-bound SQLite isolation: same IndexSourceURL restores snapshot; different URL misses.
 	store := &Store{}
-	loaded, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, cfg.MaxIndexBytes, cfg.MaxIndexEntries, true)
+	loaded, err := store.LoadFromDB(context.Background(), stateDB, cfg.IndexSourceURL, true)
 	if err != nil || len(loaded.Entries) != 1 {
 		t.Fatalf("expected LoadFromDB to restore matching source snapshot: err=%v", err)
 	}
-	if _, err := store.LoadFromDB(context.Background(), stateDB, blobServer.URL+"/other-index.json", cfg.MaxIndexBytes, cfg.MaxIndexEntries, true); err == nil {
+	if _, err := store.LoadFromDB(context.Background(), stateDB, blobServer.URL+"/other-index.json", true); err == nil {
 		t.Fatal("expected different IndexSourceURL to be isolated in sqlite")
 	}
 
@@ -794,7 +783,7 @@ func TestServer_ColdSHA512Abort_Over64MiBStream_ZeroLen_AndRedirects(t *testing.
 		{Name: "big", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integBig, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/big.tgz"}}},
 		{Name: "zero", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integZero, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/zero.tgz"}}},
 		{Name: "loop", Version: "1.0.0", Description: "d", Authors: []string{"x"}, License: "MIT", Integrity: integLoop, Channels: []Channel{{Kind: "mirror", URL: up.URL + "/loop.tgz"}}},
-	}), 100, true)
+	}), true)
 	if err != nil {
 		t.Fatal(err)
 	}

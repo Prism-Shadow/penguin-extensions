@@ -51,8 +51,6 @@ type Config struct {
 	IndexSourceURL     string   `json:"indexSourceUrl"`
 	IndexSyncInterval  Duration `json:"indexSyncInterval"`
 	IndexMaxAge        Duration `json:"indexMaxAge"`
-	MaxIndexBytes      int64    `json:"maxIndexBytes"`
-	MaxIndexEntries    int      `json:"maxIndexEntries"`
 	HotVersionsPerPkg  int      `json:"hotVersionsPerPkg"`
 	HotMaxFileBytes    int64    `json:"hotMaxFileBytes"`
 	HotDiskBudgetBytes int64    `json:"hotDiskBudgetBytes"`
@@ -94,8 +92,6 @@ func DefaultConfig() Config {
 		IndexSourceURL:           "https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json",
 		IndexSyncInterval:        Duration(10 * time.Minute),
 		IndexMaxAge:              Duration(2 * time.Hour),
-		MaxIndexBytes:            8 * 1024 * 1024,
-		MaxIndexEntries:          10000,
 		HotVersionsPerPkg:        2,
 		HotMaxFileBytes:          128 * 1024 * 1024,
 		HotDiskBudgetBytes:       12 * 1024 * 1024 * 1024,
@@ -171,9 +167,6 @@ func (c Config) Validate() error {
 	}
 	if c.MaxColdPerIP > c.MaxColdConcurrency {
 		return fmt.Errorf("maxColdPerIP (%d) must be <= maxColdConcurrency (%d)", c.MaxColdPerIP, c.MaxColdConcurrency)
-	}
-	if c.MaxIndexBytes <= 0 || c.MaxIndexEntries <= 0 {
-		return fmt.Errorf("maxIndexBytes and maxIndexEntries must be > 0")
 	}
 	if c.UpstreamHeaderTimeout.Std() <= 0 || c.StreamStallTimeout.Std() <= 0 {
 		return fmt.Errorf("upstreamHeaderTimeout and streamStallTimeout must be > 0")
