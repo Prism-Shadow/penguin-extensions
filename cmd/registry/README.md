@@ -1,6 +1,6 @@
 # Penguin Registry (`cmd/registry`)
 
-Lightweight Go binary serving the PenguinHarness plugin index (`/index/index.json`),
+Lightweight Go binary serving the PenguinHarness plugin index (`/index/v1/index.json`),
 allowlisted release blob accelerator (`/blob/*`), and immutable static landing-page
 puller via a single `config.json`.
 
@@ -9,7 +9,7 @@ puller via a single `config.json`.
 - **Single authoritative publisher (decoupled from warming):** One background loop
   fetches and validates `index.json` (`encoding/json/v2`, rejecting duplicate/case-variant
   keys, supporting explicit empty `[]` deny-all generations), persists it into SQLite (`<dataDir>/state/registry.db`, along with blob GC marks) scoped to `indexSourceUrl`, and atomically swaps one
-  `Snapshot` serving both `/index/index.json` and `/blob/*` authorization. A separate
+  `Snapshot` serving both `/index/v1/index.json` and `/blob/*` authorization. A separate
   goroutine warms hot blobs and runs GC so revocation polls are never blocked by blob
   downloads.
 - **No allowlist bypass & fail-closed staleness:** Every `/blob/*` request (including

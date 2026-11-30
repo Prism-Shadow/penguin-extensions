@@ -38,7 +38,10 @@ import {
 } from "./vocabulary.js";
 
 /** The directory of the index repository that holds the entries. */
+export const INDEX_DIR = "index";
 export const PACKAGES_DIR = "packages";
+/** Entry tree roots accepted by the validator: canonical `index/` plus legacy `packages/` during migration. */
+export const ENTRY_ROOTS = [INDEX_DIR, PACKAGES_DIR] as const;
 
 export interface Manifest {
   /** npm specifier — the name an operator puts into a Project's `[plugins]` table. */
@@ -123,9 +126,13 @@ export class ManifestError extends Error {
   }
 }
 
-/** `@scope/widgets`, `1.2.3` ⇒ `packages/@scope/wi/dg/widgets/1.2.3/manifest.toml`. */
-export function manifestPathFor(name: string, version: string): string {
-  return `${PACKAGES_DIR}/${keylessEntryDir(name, version)}/${MANIFEST_FILE}`;
+/** `@scope/widgets`, `1.2.3` ⇒ `index/@scope/wi/dg/widgets/1.2.3/manifest.toml`. */
+export function manifestPathFor(
+  name: string,
+  version: string,
+  rootDir: string = INDEX_DIR,
+): string {
+  return `${rootDir}/${keylessEntryDir(name, version)}/${MANIFEST_FILE}`;
 }
 
 function asStringArray(value: unknown): string[] | null {
@@ -174,11 +181,12 @@ export function parseManifest(source: string, file: string): Manifest {
   // The path spells the entry: its bucket, its name, its version and its content, each checked.
   if (name !== null && isPackageName(name)) {
     const posix = file.split("\\").join("/");
-    const under = `${PACKAGES_DIR}/${nameDir(name)}/`;
+    const matchedRoot = ENTRY_ROOTS.find((r) => posix.startsWith(`${r}/`));
+    const rootDir = matchedRoot ?? INDEX_DIR;
+    const under = `${rootDir}/${nameDir(name)}/`;
     if (!posix.startsWith(under)) {
-      const filed = posix.startsWith(`${PACKAGES_DIR}/`)
-        ? parseEntryPath(posix.slice(PACKAGES_DIR.length + 1))
-        : null;
+      const filed =
+        matchedRoot !== undefined ? parseEntryPath(posix.slice(matchedRoot.length + 1)) : null;
       problems.push(
         filed !== null && filed.name === name
           ? `the path files "${name}" under bucket ${filed.bucket.join("/")}, its name spells ${bucketOf(name).join("/")}: it must live under ${under}`

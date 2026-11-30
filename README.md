@@ -1,20 +1,22 @@
 # PenguinHarness Plugin Index
 
+[中文版](README.zh.md)
+
 The official plugin catalogue, validation toolchain, and content-addressed blob accelerator
-for [PenguinHarness][harness]. Plugin authors submit signed manifest entries via pull
-request; CI verifies every submission and publishes static index artifacts mirrored by
+for [PenguinHarness][harness]. Plugin authors submit manifest entries under `index/` via
+pull request; CI verifies every submission and publishes static index artifacts mirrored by
 `plugins.penguin.ooo`, GitHub Releases, and GitHub Pages.
 
 ## Public Endpoints
 
-| Surface                         | URL                                                                                            | Purpose                                                                                                        |
-| ------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| **Overview**                    | <https://plugins.penguin.ooo/>                                                                 | Live objective summary (`/index/index.json` size, entries, per-package `.tgz` size, ratio, and update time).   |
-| **Canonical Index (`v1`)**      | <https://plugins.penguin.ooo/index/v1/index.json>                                              | Production plugin index (`v1`, active default; alias: `/index/index.json`).                                    |
-| **Blob Accelerator**            | `https://plugins.penguin.ooo/blob/<sha512-b64url>.tgz`                                         | Verified content-addressed `.tgz` delivery and allowlisted channel mirrors (`/blob/gh/*`, `/blob/npm/*`).      |
-| **Health & Readiness**          | <https://plugins.penguin.ooo/healthz>                                                          | JSON service health, index freshness, and hot-cache telemetry (`/readyz` for readiness probes).                |
-| **GitHub Pages (Static `v1`)**  | <https://prism-shadow.github.io/penguin-harness-plugins/index/v1/index.json>                   | Pure-static `v1` mirror demonstrating zero-backend self-hosting (aliases: `/index/index.json`, `/index.json`). |
-| **GitHub Releases (`nightly`)** | <https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json> | Authoritative release-asset index refreshed on a fixed schedule.                                               |
+| Surface                         | URL                                                                                            | Purpose                                                                                                         |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| **Overview**                    | <https://plugins.penguin.ooo/>                                                                 | Live objective summary (`/index/v1/index.json` size, entries, per-package `.tgz` size, ratio, and update time). |
+| **Canonical Index (`v1`)**      | <https://plugins.penguin.ooo/index/v1/index.json>                                              | Production plugin index (`v1`, active default).                                                                 |
+| **Blob Accelerator**            | `https://plugins.penguin.ooo/blob/<sha512-b64url>.tgz`                                         | Verified content-addressed `.tgz` delivery and allowlisted channel mirrors (`/blob/gh/*`, `/blob/npm/*`).       |
+| **Health & Readiness**          | <https://plugins.penguin.ooo/healthz>                                                          | JSON service health, index freshness, and hot-cache telemetry (`/readyz` for readiness probes).                 |
+| **GitHub Pages (Static `v1`)**  | <https://prism-shadow.github.io/penguin-harness-plugins/index/v1/index.json>                   | Pure-static `v1` mirror demonstrating zero-backend self-hosting.                                                |
+| **GitHub Releases (`nightly`)** | <https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json> | Authoritative release-asset index refreshed on a fixed schedule.                                                |
 
 > **Protocol status:** `v1` (`/index/v1/index.json`) is the active production contract.
 > Prototype sparse `v2` endpoints (`/index/v2/catalog.json`, `/index/v2/pkg/<name>.json`,
@@ -27,7 +29,7 @@ This repository is a **verifiable catalogue**, not a package source host. Packag
 remain on upstream distribution channels (**GitHub Releases** and/or **npm**); each entry
 here records immutable metadata, a content hash, and channel pointers verified by CI:
 
-1. **Single integrity root (`dist.integrity`)**: every release pins an RFC 8187 / SRI
+1. **Single integrity root (`dist.integrity`)**: every release pins an SRI
    `sha512-<base64>` digest computed over the exact `.tgz` bytes. Consumers and mirror
    accelerators refuse any tarball whose SHA-512 differs.
 2. **Zero code execution during validation**: CI installs packages with lifecycle scripts
@@ -35,20 +37,20 @@ here records immutable metadata, a content hash, and channel pointers verified b
 3. **Allowlist-only blob delivery**: `cmd/registry` authorizes every `/blob/*` request
    against one atomic index snapshot (`403` for unlisted or revoked entries, `503` if index
    authority expires) and verifies cold streams incrementally before delivering the final byte.
-4. **Immutable entry paths**: once published, an entry path under `packages/` is never
+4. **Immutable entry paths**: once published, an entry path under `index/` is never
    modified or moved; superseded or withdrawn releases are marked `yanked` rather than edited
    in place.
 5. **Pure-static compatibility**: `/index/v1/index.json` is published verbatim to GitHub Pages,
    serving as a working proof that any static file server (GitHub Pages, S3/R2, Nginx) can
-   host a PenguinHarness index without custom backend logic.
+   host a PenguinHarness registry index without custom backend logic.
 
 ## Repository Layout
 
 ```text
-packages/<entry>/manifest.toml       Plugin release manifest (metadata, channels, owners)
-packages/<entry>/package-lock.json   Frozen lockfile when distributed via npm
-plugin-index/                        Shared entry schema and parser used by PenguinHarness
-src/                                 Validation checks, asset collector, and static index builder
+index/<entry>/manifest.toml          Plugin release manifest (metadata, channels, owners)
+index/<entry>/package-lock.json      Frozen lockfile when distributed via npm
+packages/penguin-plugin-index/       pnpm workspace package: validator, asset collector, index builder
+plugin-index/                        Shared entry schema and parser (@prismshadow/penguin-plugin-index)
 cmd/registry/                        Go HTTP index mirror, blob accelerator, and Dockerfile
 internal/registry/                   Registry server, SQLite state store, hot-blob cache, and syncers
 skills/penguin-plugin-index/         Step-by-step submission skill for harness sessions
@@ -61,7 +63,12 @@ docs/                                Normative submission rules, manifest schema
 crates.io prefix rule (`1` or `2` for 1–2 character names, `3/<c1>` for 3-character names,
 `<c1c2>/<c3c4>` otherwise) so directory fanout stays bounded at scale. For example,
 `@penguinharness/sandbox-bwrap` `0.2.2` lives under
-`packages/@penguinharness/sa/nd/sandbox-bwrap/0.2.2/`.
+`index/@penguinharness/sa/nd/sandbox-bwrap/0.2.2/`.
+
+> **Migration note:** Existing entries have moved from `packages/<entry>/` to `index/<entry>/`.
+> **All new pull requests must commit entries under `index/<entry>/`.** Legacy
+> `packages/<entry>/` paths remain temporarily accepted by CI so in-flight pull requests are
+> not disrupted.
 
 ## Submitting a Plugin
 
@@ -72,10 +79,10 @@ submission skill ([docs/submitting-with-a-skill.md](docs/submitting-with-a-skill
 1. **Publish the package**: publish an ESM plugin tarball (or resource-only skill/workbench
    package declaring `ifaces.json`) to **npm** and/or an immutable HTTPS release channel
    (such as **GitHub Releases**) under an [allowed license](docs/licensing.md).
-2. **Create the entry**:
-   - For npm packages, run `pnpm new-entry <name>@<version>` to scaffold `manifest.toml`,
-     `package-lock.json`, and `integrity`.
-   - For HTTPS / GitHub Releases channels, author `manifest.toml` per
+2. **Create the entry under `index/`**:
+   - For npm packages, run `pnpm new-entry <name>@<version>` to scaffold
+     `index/<entry>/manifest.toml`, `package-lock.json`, and `integrity`.
+   - For HTTPS / GitHub Releases channels, author `index/<entry>/manifest.toml` per
      [docs/manifest.md](docs/manifest.md).
    - Fill in `categories` ([docs/categories.md](docs/categories.md)) and `owners`.
 3. **Open a pull request**: CI validates schema, path immutability, upstream tarball
@@ -83,7 +90,7 @@ submission skill ([docs/submitting-with-a-skill.md](docs/submitting-with-a-skill
 
 ## Consuming the Index
 
-The `v1` index is a flat JSON array of release entries:
+The `v1` index (`/index/v1/index.json`) is a flat JSON array of release entries:
 
 ```json
 [
@@ -121,8 +128,8 @@ Client guidelines:
 Two self-hosting options are supported out of the box:
 
 - **Static mirror (index only)**: run `pnpm build` and serve `dist/` from any static host
-  (GitHub Pages, Nginx, Cloudflare Pages, S3/R2). This exposes `/index/v1/index.json` and
-  `/index/index.json` with zero runtime compute.
+  (GitHub Pages, Nginx, Cloudflare Pages, S3/R2). This serves `/index/v1/index.json` with
+  zero runtime compute.
 - **Full accelerator (`cmd/registry`)**: Go server providing atomic snapshot serving,
   2-level hex-sharded SSD hot blob caching, O(1)-RAM SHA-512-verified cold streaming,
   adaptive bandwidth yielding, and SQLite state persistence. See
@@ -137,14 +144,14 @@ docker build -f cmd/registry/Dockerfile -t penguin-registry:latest .
 
 ### Index & Validation (Node / pnpm)
 
-| Command                           | Purpose                                                                                                              |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `pnpm new-entry <name>@<version>` | Scaffold `manifest.toml`, lockfile, and `integrity` from a published npm package.                                    |
-| `pnpm validate`                   | Run offline schema, path, ownership, and immutability checks.                                                        |
-| `pnpm check-npm`                  | Verify upstream npm / HTTPS channels, tarball hashes, and archive contents (`--all` for full check).                 |
-| `pnpm build`                      | Build `dist/index.json`, `dist/index/index.json`, `dist/index/v1/index.json`, and `dist/assets/`.                    |
-| `pnpm check-harness`              | Verify `dist/index.json` against every supported PenguinHarness release reader (and `HARNESS_MAIN_READER` when set). |
-| `pnpm test`                       | Run unit tests for validators, asset collection, and `plugin-index`.                                                 |
+| Command                           | Purpose                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `pnpm new-entry <name>@<version>` | Scaffold `index/<entry>/manifest.toml`, lockfile, and `integrity` from a published npm package.                    |
+| `pnpm validate`                   | Run offline schema, path, ownership, and immutability checks across `index/` (and legacy `packages/`).             |
+| `pnpm check-npm`                  | Verify upstream npm / HTTPS channels, tarball hashes, and archive contents (`--all` for full check).               |
+| `pnpm build`                      | Build `dist/index/v1/index.json`, `dist/index.json`, and `dist/assets/`.                                           |
+| `pnpm check-harness`              | Verify the built index against every supported PenguinHarness release reader (and `HARNESS_MAIN_READER` when set). |
+| `pnpm test`                       | Run unit tests for `packages/penguin-plugin-index` and `plugin-index`.                                             |
 
 ### Registry & Blob Server (Go)
 

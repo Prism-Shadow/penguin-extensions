@@ -41,7 +41,7 @@ pnpm new-entry @acme/widgets@1.2.3
 ```
 
 That resolves the package's lock against npm, installs from it (scripts disabled),
-computes the content hash, and writes `packages/@acme/wi/dg/widgets/1.2.3/` with two
+computes the content hash, and writes `index/@acme/wi/dg/widgets/1.2.3/` with two
 files: `package-lock.json`, and a `manifest.toml` filled in from your `package.json`:
 
 ```toml

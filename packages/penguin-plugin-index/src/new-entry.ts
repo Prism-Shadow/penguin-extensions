@@ -4,7 +4,7 @@
  * Nobody computes an integrity by hand. This resolves the package's lock against the
  * registry, installs from it exactly as `pnpm check-npm` will (the shared package's one
  * install), archives and hashes what it produced, and writes the entry's keyless
- * directory `packages/[<@scope>/]<bucket>/<name>/<version>/` with the lock and a
+ * directory `index/[<@scope>/]<bucket>/<name>/<version>/` with the lock and a
  * manifest filled in from the package's own package.json. `categories` and `owners` are
  * left empty for the submitter to fill: `pnpm validate` says so until they are.
  *
@@ -21,7 +21,7 @@ import {
   LOCK_FILE,
   MANIFEST_FILE,
   packageFiles,
-  PACKAGES_DIR,
+  INDEX_DIR,
   resolveLock,
 } from "@prismshadow/penguin-plugin-index";
 import semver from "semver";
@@ -110,7 +110,7 @@ try {
     channels: [{ kind: "npm" }],
   };
 
-  const dir = path.join(PACKAGES_DIR, ...keylessEntryDir(name, version).split("/"));
+  const dir = path.join(INDEX_DIR, ...keylessEntryDir(name, version).split("/"));
   if (fs.existsSync(path.join(dir, MANIFEST_FILE))) {
     console.error(`${dir}/${MANIFEST_FILE} already exists — ${name}@${version} is already entered`);
     process.exit(1);

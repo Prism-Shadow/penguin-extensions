@@ -3,12 +3,12 @@
 An entry is one package at one version with one content. It is a directory:
 
 ```
-packages/[<@scope>/]<bucket>/<name>/<version>/
+index/[<@scope>/]<bucket>/<name>/<version>/
   manifest.toml
   package-lock.json
 ```
 
-— or `packages/[<@scope>/]<bucket>/<name>/<version>/<key>/` once more than one content
+— or `index/[<@scope>/]<bucket>/<name>/<version>/<key>/` once more than one content
 shares the name and version. The keyless form is the ordinary one: a version has one
 content, and validation refuses a keyless entry beside any other entry of the same name
 and version. The keyed form exists for a store holding an older content beside a fresh
@@ -20,7 +20,7 @@ that length, `3/<first character>` for three characters, and `<characters 1–2>
 many plugins are listed.
 
 The path is not a convention the tooling tolerates — it is checked. It spells the
-package's `name` (`@acme/widgets` lives under `packages/@acme/wi/dg/widgets/` and
+package's `name` (`@acme/widgets` lives under `index/@acme/wi/dg/widgets/` and
 nowhere else), the bucket that name files under, and its `version` — plus, on a keyed
 path, the base64url of the `integrity`'s digest. So a new version is a new directory, a
 new content of one version is another directory beside it, and nothing about a listed
@@ -32,7 +32,7 @@ this repository ignores those two, so it is a store without package data and a s
 is a checkout of it with the data filled in.
 
 Unknown keys are rejected. A typo in a key name is a mistake we would rather report than
-silently ignore. Nothing else may live under `packages/`.
+silently ignore. Nothing else may live under `index/` (legacy `packages/<entry>/` PRs are temporarily accepted during migration; new PRs must commit under `index/`).
 
 ## Fields
 
@@ -147,7 +147,7 @@ old one.
 ## What is checked, and where
 
 **Offline** (`pnpm validate`): every rule in the table above, the lock's shape, and
-that nothing but entries lives under `packages/`; plus the change-level rules — no moved
+that nothing but entries lives under `index/`; plus the change-level rules — no moved
 entries (a maintainer may carry a schema migration that moves them), no deletions in
 place of a yank, only a name's owners may add entries under it, and only an entry's
 owners may edit it.

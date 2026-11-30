@@ -2,7 +2,7 @@
  * Builds the artifact this repository exists to publish: `dist/index.json`, the
  * document a PenguinHarness deployment fetches through its HTTP plugin registry.
  *
- * A flat array of entries, one per entry directory under `packages/` that is not yanked,
+ * A flat array of entries, one per entry directory under `index/` (or legacy `packages/`) that is not yanked,
  * each carrying its `integrity`. A name may appear more than once — several versions,
  * or several contents of one version — and the consumer picks by semver; the
  * integrity is what it checks a fetched package against before storing it. The shape
@@ -138,7 +138,6 @@ if (fs.existsSync(cacheRoot)) {
 const payload = JSON.stringify(entries);
 fs.writeFileSync(path.join(outDir, "index.json"), payload);
 fs.mkdirSync(path.join(outDir, "index", "v1"), { recursive: true });
-fs.writeFileSync(path.join(outDir, "index", "index.json"), payload);
 fs.writeFileSync(path.join(outDir, "index", "v1", "index.json"), payload);
 fs.writeFileSync(path.join(outDir, "index.html"), landingPage(entries.length));
 console.log(
@@ -161,10 +160,8 @@ function landingPage(count: number): string {
   </head>
   <body>
     <h1>PenguinHarness plugin index</h1>
-    <p>Static v1 registry endpoints (currently listing ${count} entr${count === 1 ? "y" : "ies"}):
-      <a href="./index/v1/index.json"><code>/index/v1/index.json</code></a>
-      (aliases: <a href="./index/index.json"><code>/index/index.json</code></a>,
-      <a href="./index.json"><code>/index.json</code></a>).</p>
+    <p>Static v1 registry endpoint (currently listing ${count} entr${count === 1 ? "y" : "ies"}):
+      <a href="./index/v1/index.json"><code>/index/v1/index.json</code></a>.</p>
     <p>It is generated from the entries in
       <a href="https://github.com/Prism-Shadow/penguin-harness-plugins">Prism-Shadow/penguin-harness-plugins</a>.
       To list a plugin, open a pull request there.</p>
