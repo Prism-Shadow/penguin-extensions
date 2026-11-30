@@ -494,13 +494,68 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+type homeRow struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Key       string `json:"key"`
+	Size      int64  `json:"size"`
+	UpdatedAt int64  `json:"updatedAt"`
+	Latest    bool   `json:"latest"`
+}
+
+type homePayload struct {
+	IndexBytes int       `json:"indexBytes"`
+	Entries    int       `json:"entries"`
+	Rows       []homeRow `json:"rows"`
+}
+
+func (s *Server) buildHomePayload() homePayload {
+	snap := s.store.Get()
+	if snap == nil {
+		return homePayload{Rows: []homeRow{}}
+	}
+	latestIdx := make(map[string]int, len(snap.Entries))
+	for i, e := range snap.Entries {
+		if prev, ok := latestIdx[e.Name]; !ok || CompareSemver(e.Version, snap.Entries[prev].Version) > 0 {
+			latestIdx[e.Name] = i
+		}
+	}
+	rows := make([]homeRow, 0, len(snap.Entries))
+	for i, e := range snap.Entries {
+		key, _ := BlobKeyFromIntegrity(e.Integrity)
+		var size int64 = -1
+		if p, err := HotBlobPath(s.cfg.BlobsDir, key); err == nil {
+			if info, serr := os.Stat(p); serr == nil && info.Mode().IsRegular() {
+				size = info.Size()
+			}
+		}
+		rows = append(rows, homeRow{
+			Name:      e.Name,
+			Version:   e.Version,
+			Key:       key,
+			Size:      size,
+			UpdatedAt: e.UpdatedAt,
+			Latest:    latestIdx[e.Name] == i,
+		})
+	}
+	return homePayload{
+		IndexBytes: len(snap.RawJSON),
+		Entries:    len(snap.Entries),
+		Rows:       rows,
+	}
+}
+
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
+	rawJSON, _ := jsonv2.Marshal(s.buildHomePayload())
+	safeJSON := bytes.ReplaceAll(rawJSON, []byte("</"), []byte("<\\/"))
+	page := bytes.Replace(homeHTML, []byte("__REGISTRY_DATA__"), safeJSON, 1)
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(homeHTML)
+		_, _ = w.Write(page)
 	}
 }
 

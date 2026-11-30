@@ -45,7 +45,7 @@
         background: var(--bg);
         color: var(--fg);
         font:
-          14px/1.55 -apple-system,
+          13.5px/1.5 -apple-system,
           BlinkMacSystemFont,
           "Inter",
           "Segoe UI",
@@ -54,7 +54,6 @@
           sans-serif;
         -webkit-font-smoothing: antialiased;
       }
-      code,
       .mono {
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 12.5px;
@@ -68,129 +67,79 @@
         border-bottom-color: var(--fg);
       }
       main {
-        max-width: 920px;
+        max-width: 900px;
         margin: 0 auto;
-        padding: 40px 20px 72px;
+        padding: 36px 20px 64px;
       }
       header {
         display: flex;
-        align-items: baseline;
+        align-items: center;
         justify-content: space-between;
-        gap: 16px;
-        padding-bottom: 20px;
+        gap: 12px;
+        padding-bottom: 16px;
         border-bottom: 1px solid var(--line);
       }
       h1 {
         margin: 0;
-        font-size: 18px;
+        font-size: 16px;
         font-weight: 600;
         letter-spacing: -0.02em;
       }
-      .sub {
-        color: var(--muted);
-        font-size: 13px;
-        margin-top: 4px;
-      }
-      .controls {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        flex-shrink: 0;
-      }
-      .pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 2px 9px;
-        border: 1px solid var(--line);
-        font-size: 12px;
-        letter-spacing: 0.01em;
-      }
-      .dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: var(--fg);
-      }
-      .dot.off {
-        background: transparent;
-        border: 1px solid var(--muted);
-      }
-      button.theme {
+      button {
         background: transparent;
         color: var(--fg);
         border: 1px solid var(--line);
-        padding: 3px 10px;
+        padding: 3px 9px;
         font: inherit;
         font-size: 12px;
         cursor: pointer;
       }
-      button.theme:hover {
+      button:hover,
+      button[aria-pressed="true"] {
         background: var(--inv-bg);
         color: var(--inv-fg);
         border-color: var(--inv-bg);
       }
-      .stats {
+      .summary {
         display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         border-bottom: 1px solid var(--line);
       }
-      .stat {
-        padding: 16px 14px 16px 0;
+      .cell {
+        padding: 14px 14px 14px 0;
       }
-      .stat + .stat {
+      .cell + .cell {
         padding-left: 16px;
         border-left: 1px solid var(--line);
       }
-      .stat-k {
+      .k {
         font-size: 11px;
         text-transform: uppercase;
         letter-spacing: 0.08em;
         color: var(--muted);
       }
-      .stat-v {
+      .v {
         margin-top: 4px;
-        font-size: 20px;
+        font-size: 17px;
         font-weight: 600;
-        letter-spacing: -0.02em;
+        letter-spacing: -0.01em;
       }
-      .endpoints {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px 18px;
-        padding: 14px 0;
-        border-bottom: 1px solid var(--line);
+      .sub {
+        margin-top: 2px;
+        font-size: 11.5px;
         color: var(--muted);
-        font-size: 12.5px;
-      }
-      .endpoints a {
-        color: var(--fg);
       }
       .toolbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        margin: 24px 0 12px;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 20px 0 10px;
       }
-      input[type="search"] {
-        width: 100%;
-        max-width: 340px;
-        padding: 7px 10px;
-        background: var(--surface);
-        color: var(--fg);
-        border: 1px solid var(--line);
-        font: inherit;
-        font-size: 13px;
-        outline: none;
-      }
-      input[type="search"]:focus {
-        border-color: var(--fg);
-      }
-      .count {
-        color: var(--muted);
-        font-size: 12px;
-        white-space: nowrap;
+      .btn-group {
+        display: inline-flex;
+        gap: 6px;
       }
       table {
         width: 100%;
@@ -206,80 +155,104 @@
         color: var(--muted);
         padding: 8px 10px 8px 0;
         border-bottom: 1px solid var(--fg);
+        user-select: none;
+      }
+      th.sortable {
+        cursor: pointer;
+      }
+      th.sortable:hover,
+      th.active {
+        color: var(--fg);
       }
       td {
-        padding: 11px 10px 11px 0;
+        padding: 9px 10px 9px 0;
         border-bottom: 1px solid var(--line);
-        vertical-align: top;
-        word-break: break-word;
+        vertical-align: middle;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       tr:hover td {
         background: var(--surface);
       }
       .col-name {
-        width: 32%;
+        width: 34%;
       }
       .col-ver {
         width: 16%;
       }
-      .col-desc {
-        width: 40%;
+      .col-size {
+        width: 14%;
+        text-align: right;
       }
-      .col-dl {
-        width: 12%;
+      .col-ratio {
+        width: 18%;
+        text-align: right;
+      }
+      .col-time {
+        width: 18%;
         text-align: right;
         padding-right: 0;
       }
-      th.col-dl {
+      th.col-size,
+      th.col-ratio,
+      th.col-time {
         text-align: right;
+      }
+      th.col-time {
         padding-right: 0;
       }
-      .pkg-name {
-        font-weight: 600;
+      .ratio-wrap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        width: 100%;
       }
-      .meta {
+      .bar-track {
+        width: 56px;
+        height: 4px;
+        background: var(--line);
+        flex-shrink: 0;
+      }
+      .bar-fill {
+        height: 100%;
+        background: var(--fg);
+      }
+      .muted {
         color: var(--muted);
-        font-size: 12px;
-        margin-top: 2px;
       }
       .empty {
-        padding: 32px 0;
-        color: var(--muted);
+        padding: 28px 0;
         text-align: center;
-        border-bottom: 1px solid var(--line);
-      }
-      footer {
-        margin-top: 32px;
-        display: flex;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 8px;
         color: var(--muted);
-        font-size: 12px;
       }
       @media (max-width: 680px) {
-        .stats {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+        .summary {
+          grid-template-columns: 1fr;
         }
-        .stat:nth-child(3) {
+        .cell + .cell {
           padding-left: 0;
           border-left: none;
           border-top: 1px solid var(--line);
         }
-        .stat:nth-child(4) {
-          border-top: 1px solid var(--line);
-        }
-        .col-desc {
+        .bar-track {
           display: none;
         }
         .col-name {
-          width: 52%;
+          width: 38%;
         }
         .col-ver {
-          width: 28%;
+          width: 18%;
         }
-        .col-dl {
-          width: 20%;
+        .col-size {
+          width: 14%;
+        }
+        .col-ratio {
+          width: 12%;
+        }
+        .col-time {
+          width: 18%;
         }
       }
     </style>
@@ -287,89 +260,60 @@
   <body>
     <main>
       <header>
-        <div>
-          <h1 class="mono">plugins.penguin.ooo</h1>
-          <div class="sub">
-            PenguinHarness plugin index &amp; content-addressed blob accelerator
-          </div>
-        </div>
-        <div class="controls">
-          <span class="pill mono"
-            ><span id="dot" class="dot off"></span><span id="status">loading</span></span
-          >
-          <button id="themeBtn" class="theme mono" type="button" aria-label="Toggle theme">
-            theme
-          </button>
-        </div>
+        <h1 class="mono">plugins.penguin.ooo</h1>
+        <button id="themeBtn" class="mono" type="button" aria-label="Toggle theme">theme</button>
       </header>
 
-      <section class="stats" aria-label="Registry summary">
-        <div class="stat">
-          <div class="stat-k">Packages</div>
-          <div id="s-pkgs" class="stat-v mono">—</div>
+      <section class="summary" aria-label="Index summary">
+        <div class="cell">
+          <div class="k mono"><a href="/index/index.json">/index/index.json</a></div>
+          <div id="idx-size" class="v mono">—</div>
+          <div id="idx-bytes" class="sub mono">—</div>
         </div>
-        <div class="stat">
-          <div class="stat-k">Releases</div>
-          <div id="s-entries" class="stat-v mono">—</div>
+        <div class="cell">
+          <div class="k">Entries</div>
+          <div id="idx-entries" class="v mono">—</div>
+          <div id="idx-pkgs" class="sub mono">—</div>
         </div>
-        <div class="stat">
-          <div class="stat-k">Hot Blobs</div>
-          <div id="s-hot" class="stat-v mono">—</div>
-        </div>
-        <div class="stat">
-          <div class="stat-k">Cold Rate</div>
-          <div id="s-rate" class="stat-v mono">—</div>
+        <div class="cell">
+          <div class="k">Total Blob Size</div>
+          <div id="total-size" class="v mono">—</div>
+          <div id="total-scope" class="sub mono">—</div>
         </div>
       </section>
 
-      <nav class="endpoints mono" aria-label="API endpoints">
-        <span><a href="/index/index.json">/index/index.json</a></span>
-        <span>/blob/&lt;sha512-b64url&gt;.tgz</span>
-        <span>/blob/gh/&lt;owner&gt;/&lt;repo&gt;/…</span>
-        <span><a href="/healthz">/healthz</a></span>
-      </nav>
-
       <div class="toolbar">
-        <input
-          id="q"
-          type="search"
-          placeholder="Filter plugins by name, description, license…"
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <span id="count" class="count mono"></span>
+        <div class="btn-group mono" role="group" aria-label="Version scope">
+          <button id="scope-latest" type="button" aria-pressed="true">latest</button>
+          <button id="scope-all" type="button" aria-pressed="false">all</button>
+        </div>
+        <div class="btn-group mono" role="group" aria-label="Sort order">
+          <button id="sort-size" type="button" aria-pressed="true">size ↓</button>
+          <button id="sort-time" type="button" aria-pressed="false">updated</button>
+        </div>
       </div>
 
       <table>
         <thead>
           <tr>
             <th class="col-name">Package</th>
-            <th class="col-ver">Latest</th>
-            <th class="col-desc">Description</th>
-            <th class="col-dl">Blob</th>
+            <th class="col-ver">Version</th>
+            <th id="th-size" class="col-size sortable active">Size ↓</th>
+            <th class="col-ratio">Size Ratio</th>
+            <th id="th-time" class="col-time sortable">Updated</th>
           </tr>
         </thead>
-        <tbody id="rows">
-          <tr>
-            <td colspan="4" class="empty mono">Loading /index/index.json…</td>
-          </tr>
-        </tbody>
+        <tbody id="rows"></tbody>
       </table>
-
-      <footer class="mono">
-        <span id="sync">Last sync: —</span>
-        <span
-          ><a href="https://github.com/Prism-Shadow/penguin-harness-plugins" rel="noopener"
-            >source</a
-          ></span
-        >
-      </footer>
     </main>
 
+    <script id="registry-data" type="application/json">
+      __REGISTRY_DATA__
+    </script>
     <script>
       (() => {
         const root = document.documentElement;
-        const btn = document.getElementById("themeBtn");
+        const themeBtn = document.getElementById("themeBtn");
         const mq = window.matchMedia("(prefers-color-scheme: dark)");
 
         function activeTheme() {
@@ -379,163 +323,176 @@
         }
         function applyTheme(t, persist) {
           root.setAttribute("data-theme", t);
-          btn.textContent = t === "dark" ? "light" : "dark";
+          themeBtn.textContent = t === "dark" ? "light" : "dark";
           if (persist) localStorage.setItem("theme", t);
         }
         applyTheme(activeTheme(), false);
-        btn.addEventListener("click", () =>
+        themeBtn.addEventListener("click", () =>
           applyTheme(activeTheme() === "dark" ? "light" : "dark", true),
         );
 
-        function integrityToKey(integrity) {
-          if (typeof integrity !== "string" || !integrity.startsWith("sha512-")) return "";
-          return integrity.slice(7).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-        }
-
-        function cmpVer(a, b) {
-          const pa = String(a).replace(/^v/, "").split(/[-+]/)[0].split(".").map(Number);
-          const pb = String(b).replace(/^v/, "").split(/[-+]/)[0].split(".").map(Number);
-          for (let i = 0; i < 3; i++) {
-            const d = (pa[i] || 0) - (pb[i] || 0);
-            if (d !== 0) return d;
+        function fmtBytes(n) {
+          if (typeof n !== "number" || n < 0) return "—";
+          const units = ["B", "KiB", "MiB", "GiB"];
+          let v = n;
+          let i = 0;
+          while (v >= 1024 && i < units.length - 1) {
+            v /= 1024;
+            i++;
           }
-          const aPre = String(a).includes("-");
-          const bPre = String(b).includes("-");
-          if (aPre !== bPre) return aPre ? -1 : 1;
-          return String(a).localeCompare(String(b));
+          return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
         }
 
-        let packages = [];
+        function fmtTime(sec) {
+          if (!sec || sec <= 0) return "—";
+          const d = new Date(sec * 1000);
+          const pad = (x) => String(x).padStart(2, "0");
+          return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+        }
+
+        let data = { indexBytes: 0, entries: 0, rows: [] };
+        try {
+          const raw = document.getElementById("registry-data").textContent.trim();
+          if (raw) data = JSON.parse(raw);
+        } catch {}
+
+        const allRows = Array.isArray(data.rows) ? data.rows : [];
+        const latestRows = allRows.filter((r) => r.latest);
+
+        document.getElementById("idx-size").textContent = fmtBytes(data.indexBytes || 0);
+        document.getElementById("idx-bytes").textContent =
+          `${(data.indexBytes || 0).toLocaleString("en-US")} B`;
+        document.getElementById("idx-entries").textContent = String(data.entries || 0);
+        document.getElementById("idx-pkgs").textContent = `${latestRows.length} packages`;
+
+        let scope = "latest";
+        let sortKey = "size";
+        let sortDir = "desc";
+
         const rowsEl = document.getElementById("rows");
-        const countEl = document.getElementById("count");
-        const qEl = document.getElementById("q");
+        const scopeLatestBtn = document.getElementById("scope-latest");
+        const scopeAllBtn = document.getElementById("scope-all");
+        const sortSizeBtn = document.getElementById("sort-size");
+        const sortTimeBtn = document.getElementById("sort-time");
+        const thSize = document.getElementById("th-size");
+        const thTime = document.getElementById("th-time");
+
+        function setSort(key) {
+          if (sortKey === key) {
+            sortDir = sortDir === "desc" ? "asc" : "desc";
+          } else {
+            sortKey = key;
+            sortDir = "desc";
+          }
+          render();
+        }
+
+        function setScope(next) {
+          scope = next;
+          render();
+        }
+
+        scopeLatestBtn.addEventListener("click", () => setScope("latest"));
+        scopeAllBtn.addEventListener("click", () => setScope("all"));
+        sortSizeBtn.addEventListener("click", () => setSort("size"));
+        sortTimeBtn.addEventListener("click", () => setSort("updatedAt"));
+        thSize.addEventListener("click", () => setSort("size"));
+        thTime.addEventListener("click", () => setSort("updatedAt"));
 
         function render() {
-          const q = qEl.value.trim().toLowerCase();
-          const list = q
-            ? packages.filter(
-                (p) =>
-                  p.name.toLowerCase().includes(q) ||
-                  p.description.toLowerCase().includes(q) ||
-                  p.license.toLowerCase().includes(q),
-              )
-            : packages;
+          const arrow = sortDir === "desc" ? "↓" : "↑";
+          scopeLatestBtn.setAttribute("aria-pressed", String(scope === "latest"));
+          scopeAllBtn.setAttribute("aria-pressed", String(scope === "all"));
+          sortSizeBtn.setAttribute("aria-pressed", String(sortKey === "size"));
+          sortTimeBtn.setAttribute("aria-pressed", String(sortKey === "updatedAt"));
+          sortSizeBtn.textContent = sortKey === "size" ? `size ${arrow}` : "size";
+          sortTimeBtn.textContent = sortKey === "updatedAt" ? `updated ${arrow}` : "updated";
+          thSize.classList.toggle("active", sortKey === "size");
+          thTime.classList.toggle("active", sortKey === "updatedAt");
+          thSize.textContent = sortKey === "size" ? `Size ${arrow}` : "Size";
+          thTime.textContent = sortKey === "updatedAt" ? `Updated ${arrow}` : "Updated";
 
-          countEl.textContent = `${list.length} / ${packages.length} packages`;
+          const base = scope === "latest" ? latestRows : allRows;
+          const totalSize = base.reduce((acc, r) => acc + (r.size > 0 ? r.size : 0), 0);
+          const knownCount = base.filter((r) => r.size >= 0).length;
+          document.getElementById("total-size").textContent = fmtBytes(totalSize);
+          document.getElementById("total-scope").textContent =
+            `${knownCount} / ${base.length} cached`;
+
+          const sorted = base.slice().sort((a, b) => {
+            const av = sortKey === "size" ? a.size : a.updatedAt;
+            const bv = sortKey === "size" ? b.size : b.updatedAt;
+            if (av !== bv) return sortDir === "desc" ? bv - av : av - bv;
+            return a.name.localeCompare(b.name) || b.version.localeCompare(a.version);
+          });
+
           rowsEl.textContent = "";
-
-          if (list.length === 0) {
+          if (sorted.length === 0) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 4;
+            td.colSpan = 5;
             td.className = "empty mono";
-            td.textContent =
-              packages.length === 0 ? "No plugins published." : "No matching plugins.";
+            td.textContent = "No entries.";
             tr.appendChild(td);
             rowsEl.appendChild(tr);
             return;
           }
 
           const frag = document.createDocumentFragment();
-          for (const p of list) {
+          for (const r of sorted) {
             const tr = document.createElement("tr");
 
             const tdName = document.createElement("td");
-            tdName.className = "col-name";
-            const nameDiv = document.createElement("div");
-            nameDiv.className = "pkg-name mono";
-            nameDiv.textContent = p.name;
-            const metaDiv = document.createElement("div");
-            metaDiv.className = "meta mono";
-            metaDiv.textContent = `${p.license} · ${p.count} ${p.count === 1 ? "version" : "versions"}`;
-            tdName.append(nameDiv, metaDiv);
+            tdName.className = "col-name mono";
+            if (r.key) {
+              const a = document.createElement("a");
+              a.href = `/blob/${r.key}.tgz`;
+              a.textContent = r.name;
+              tdName.appendChild(a);
+            } else {
+              tdName.textContent = r.name;
+            }
 
             const tdVer = document.createElement("td");
             tdVer.className = "col-ver mono";
-            tdVer.textContent = p.version;
+            tdVer.textContent = r.version;
 
-            const tdDesc = document.createElement("td");
-            tdDesc.className = "col-desc";
-            tdDesc.textContent = p.description;
+            const tdSize = document.createElement("td");
+            tdSize.className = "col-size mono";
+            tdSize.textContent = fmtBytes(r.size);
 
-            const tdDl = document.createElement("td");
-            tdDl.className = "col-dl mono";
-            if (p.key) {
-              const a = document.createElement("a");
-              a.href = `/blob/${p.key}.tgz`;
-              a.textContent = ".tgz";
-              tdDl.appendChild(a);
+            const tdRatio = document.createElement("td");
+            tdRatio.className = "col-ratio mono";
+            if (r.size >= 0 && totalSize > 0) {
+              const pct = (r.size * 100) / totalSize;
+              const wrap = document.createElement("span");
+              wrap.className = "ratio-wrap";
+              const txt = document.createElement("span");
+              txt.textContent = `${pct.toFixed(2)}%`;
+              const track = document.createElement("span");
+              track.className = "bar-track";
+              const fill = document.createElement("span");
+              fill.className = "bar-fill";
+              fill.style.width = `${Math.min(100, pct).toFixed(2)}%`;
+              track.appendChild(fill);
+              wrap.append(txt, track);
+              tdRatio.appendChild(wrap);
             } else {
-              tdDl.textContent = "—";
+              tdRatio.textContent = "—";
+              tdRatio.classList.add("muted");
             }
 
-            tr.append(tdName, tdVer, tdDesc, tdDl);
+            const tdTime = document.createElement("td");
+            tdTime.className = "col-time mono muted";
+            tdTime.textContent = fmtTime(r.updatedAt);
+
+            tr.append(tdName, tdVer, tdSize, tdRatio, tdTime);
             frag.appendChild(tr);
           }
           rowsEl.appendChild(frag);
         }
 
-        qEl.addEventListener("input", render);
-
-        Promise.all([
-          fetch("/healthz")
-            .then((r) => r.json())
-            .catch(() => null),
-          fetch("/index/index.json")
-            .then((r) => r.json())
-            .catch(() => null),
-        ]).then(([health, entries]) => {
-          const dot = document.getElementById("dot");
-          const st = document.getElementById("status");
-          if (health) {
-            const ok = health.status === "ok";
-            dot.className = ok ? "dot" : "dot off";
-            st.textContent = health.status || "unknown";
-            document.getElementById("s-entries").textContent = health.entries ?? "0";
-            document.getElementById("s-hot").textContent = health.hotBlobs ?? "0";
-            document.getElementById("s-rate").textContent = health.coldRateMode || "—";
-            if (health.lastIndexSyncAt) {
-              document.getElementById("sync").textContent = `Last sync: ${health.lastIndexSyncAt}`;
-            }
-          } else {
-            st.textContent = "offline";
-          }
-
-          if (Array.isArray(entries)) {
-            const byName = new Map();
-            for (const e of entries) {
-              if (!e || !e.name) continue;
-              const cur = byName.get(e.name);
-              if (!cur) {
-                byName.set(e.name, { latest: e, count: 1 });
-              } else {
-                cur.count++;
-                if (cmpVer(e.version, cur.latest.version) > 0) cur.latest = e;
-              }
-            }
-            packages = Array.from(byName.values())
-              .map(({ latest, count }) => ({
-                name: latest.name,
-                version: latest.version || "",
-                description: latest.description || "",
-                license: latest.license || "",
-                count,
-                key: integrityToKey(latest.integrity),
-              }))
-              .sort((a, b) => a.name.localeCompare(b.name));
-            document.getElementById("s-pkgs").textContent = String(packages.length);
-            render();
-          } else {
-            rowsEl.textContent = "";
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 4;
-            td.className = "empty mono";
-            td.textContent = "Failed to load /index/index.json.";
-            tr.appendChild(td);
-            rowsEl.appendChild(tr);
-          }
-        });
+        render();
       })();
     </script>
   </body>

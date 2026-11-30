@@ -275,7 +275,7 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 	}
 	bodyHome, _ := io.ReadAll(respHome.Body)
 	respHome.Body.Close()
-	if respHome.StatusCode != http.StatusOK || !strings.Contains(respHome.Header.Get("Content-Type"), "text/html") || !bytes.Contains(bodyHome, []byte("plugins.penguin.ooo")) {
+	if respHome.StatusCode != http.StatusOK || !strings.Contains(respHome.Header.Get("Content-Type"), "text/html") || !bytes.Contains(bodyHome, []byte("plugins.penguin.ooo")) || !bytes.Contains(bodyHome, []byte(`"indexBytes"`)) || !bytes.Contains(bodyHome, []byte(`"size":32768`)) {
 		t.Fatalf("home page invalid: status=%d ct=%q", respHome.StatusCode, respHome.Header.Get("Content-Type"))
 	}
 	resp404, err := http.Get(ts.URL + "/does-not-exist")

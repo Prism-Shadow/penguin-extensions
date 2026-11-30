@@ -40,6 +40,7 @@ type Entry struct {
 	License     string    `json:"license"`
 	Integrity   string    `json:"integrity"`
 	Channels    []Channel `json:"channels"`
+	UpdatedAt   int64     `json:"updatedAt,omitempty"`
 }
 
 type AllowedBlob struct {
