@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	_ "embed"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -24,6 +25,9 @@ import (
 )
 
 const copyBufSize = 64 * 1024
+
+//go:embed home.html
+var homeHTML []byte
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -433,6 +437,7 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 		bufPool:  sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
 	}
 	// Go 1.22+ ServeMux "GET ..." matches GET and HEAD and returns 405 with Allow header for other methods.
+	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		s.writeHealth(w, http.StatusOK)
 	})
@@ -487,6 +492,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(homeHTML)
+	}
 }
 
 func (s *Server) handleIndexRedirect(w http.ResponseWriter, r *http.Request) {

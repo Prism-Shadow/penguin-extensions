@@ -269,6 +269,24 @@ func TestServer_RequestGuards_MutableETag_PoolIsolation_AndProgressLimiter(t *te
 	}
 	defer relHot()
 
+	respHome, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyHome, _ := io.ReadAll(respHome.Body)
+	respHome.Body.Close()
+	if respHome.StatusCode != http.StatusOK || !strings.Contains(respHome.Header.Get("Content-Type"), "text/html") || !bytes.Contains(bodyHome, []byte("plugins.penguin.ooo")) {
+		t.Fatalf("home page invalid: status=%d ct=%q", respHome.StatusCode, respHome.Header.Get("Content-Type"))
+	}
+	resp404, err := http.Get(ts.URL + "/does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown path status=%d want 404", resp404.StatusCode)
+	}
+
 	respIdx, err := http.Get(ts.URL + "/index/index.json")
 	if err != nil {
 		t.Fatal(err)
