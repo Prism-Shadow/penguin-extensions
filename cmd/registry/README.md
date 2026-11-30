@@ -80,6 +80,8 @@ upgrading the service.
 ```bash
 go vet ./...
 go test -race ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/penguin-registry ./cmd/registry
+CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/penguin-registry ./cmd/registry
+# Or dynamically link system libsqlite3.so (requires libsqlite3-dev at build time, libsqlite3-0 at runtime):
+# CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags libsqlite3 -trimpath -ldflags="-s -w" -o bin/penguin-registry ./cmd/registry
 ./bin/penguin-registry check-config --config /path/to/config.json
 ```
