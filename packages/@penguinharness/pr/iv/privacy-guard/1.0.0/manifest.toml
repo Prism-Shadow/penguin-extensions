@@ -4,14 +4,14 @@ description = "Inspect macOS applications for telemetry SDKs, session history sy
 authors = ["zhaozhao1220yy <@zhaozhao1220yy>"]
 license = "Apache-2.0"
 repository = "https://github.com/Prism-Shadow/penguin-harness-apps"
-homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/4350af481cff7e9bd4246dbcb41e2daf84574aee/plugins/privacy-guard"
+homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/c7eabf76850a3afb3531de3088e3ba3de6077206/plugins/privacy-guard"
 title = "Telemetry Inspector"
 title_zh = "遥测与外传检测"
 description_zh = "本地拆解 macOS 应用包并监测实时网络流量，排查统计遥测 SDK、会话历史同步与本地代码库外传风险，提供一键屏蔽规则与 AI 顾问解读。"
 keywords = ["penguin-plugin", "penguinharness", "workbench", "privacy", "telemetry"]
 categories = ["utilities"]
 owners = ["zhaozhao1220yy"]
-integrity = "sha512-2gYmJ0K5wKWqotVCrnnZCwqn7w3RT6see8WTNN9JT0YaJ0iF9hSKlbLF54LfdzG0wjtJVyR07wkhWt/IwKI/LA=="
+integrity = "sha512-QdrxeDFj2a1DWMQzGhGSN23NcR0yzGRRlr49QI1CrqF/uwT9jNCdf6A0QaITHCf0yH0P+C4QfdL0hAfjD5HAoA=="
 
 [[channels]]
 kind = "github"
