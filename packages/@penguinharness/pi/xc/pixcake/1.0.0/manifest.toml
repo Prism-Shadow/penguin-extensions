@@ -4,14 +4,14 @@ description = "Local portrait and travel photo retouching workbench with frequen
 authors = ["zhaozhao1220yy <@zhaozhao1220yy>"]
 license = "Apache-2.0"
 repository = "https://github.com/Prism-Shadow/penguin-harness-apps"
-homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/423c33d486f0e77c8524fb6e0ce1234268ac50d5/plugins/pixcake"
+homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/010db6ab8ee7c58ebf8cd0f5c92a23fddc6c4a6e/plugins/pixcake"
 title = "PixCake Studio"
 title_zh = "像素蛋糕个人版"
 description_zh = "纯本地人像与旅拍精修工作台：内置高低频双边质感磨皮、五官与全身 2D 网格液化微调、眼神光与美妆贴合、旅拍胶片 LUT 调色、手动推脸液化笔与祛痘修复笔，以及修前修后分屏卷帘对比。"
 keywords = ["penguin-plugin", "penguinharness", "workbench", "photo-editing", "portrait"]
 categories = ["learning-life", "utilities"]
 owners = ["zhaozhao1220yy"]
-integrity = "sha512-JFGunVPIFbKSUG2vO/pNTqoPE8lAYD9B4wRFHBk0z8wOedfR+4H9M1BAGpEQbiktKCa+L2/CdWSWbrsZMKA6SA=="
+integrity = "sha512-wtSXgVMGuDrPTgbnGi1csQk/FYXb6lin5Ra6FPUbIWUGvzrmB1WT/2OkOdp0jDljHzAfMM3bQnE+7j6vpj4vHw=="
 
 [[channels]]
 kind = "github"
