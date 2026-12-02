@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src/**/*.ts", "plugin-index/src/**/*.ts"]
+  "include": ["packages/penguin-plugin-index/src/**/*.ts", "plugin-index/src/**/*.ts"]
 }

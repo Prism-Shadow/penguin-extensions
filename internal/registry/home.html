@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>plugins.penguin.ooo</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --fg: #0a0a0a;
+        --muted: #666666;
+        --line: #e5e5e5;
+        --surface: #fafafa;
+        --inv-bg: #0a0a0a;
+        --inv-fg: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --bg: #0a0a0a;
+          --fg: #f5f5f5;
+          --muted: #8a8a8a;
+          --line: #242424;
+          --surface: #111111;
+          --inv-bg: #f5f5f5;
+          --inv-fg: #0a0a0a;
+        }
+      }
+      :root[data-theme="dark"] {
+        --bg: #0a0a0a;
+        --fg: #f5f5f5;
+        --muted: #8a8a8a;
+        --line: #242424;
+        --surface: #111111;
+        --inv-bg: #f5f5f5;
+        --inv-fg: #0a0a0a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          13.5px/1.5 -apple-system,
+          BlinkMacSystemFont,
+          "Inter",
+          "Segoe UI",
+          Helvetica,
+          Arial,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12.5px;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+        border-bottom: 1px solid var(--line);
+      }
+      a:hover {
+        border-bottom-color: var(--fg);
+      }
+      main {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 36px 20px 64px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid var(--line);
+      }
+      h1 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+      button {
+        background: transparent;
+        color: var(--fg);
+        border: 1px solid var(--line);
+        padding: 3px 9px;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:hover,
+      button[aria-pressed="true"] {
+        background: var(--inv-bg);
+        color: var(--inv-fg);
+        border-color: var(--inv-bg);
+      }
+      .summary {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        border-bottom: 1px solid var(--line);
+      }
+      .cell {
+        padding: 14px 14px 14px 0;
+      }
+      .cell + .cell {
+        padding-left: 16px;
+        border-left: 1px solid var(--line);
+      }
+      .k {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+      }
+      .v {
+        margin-top: 4px;
+        font-size: 17px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .sub {
+        margin-top: 2px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 20px 0 10px;
+      }
+      .btn-group {
+        display: inline-flex;
+        gap: 6px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+      }
+      th {
+        text-align: left;
+        font-size: 11px;
+        font-weight: 500;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        padding: 8px 10px 8px 0;
+        border-bottom: 1px solid var(--fg);
+        user-select: none;
+      }
+      th.sortable {
+        cursor: pointer;
+      }
+      th.sortable:hover,
+      th.active {
+        color: var(--fg);
+      }
+      td {
+        padding: 9px 10px 9px 0;
+        border-bottom: 1px solid var(--line);
+        vertical-align: middle;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      tr:hover td {
+        background: var(--surface);
+      }
+      .col-name {
+        width: 34%;
+      }
+      .col-ver {
+        width: 16%;
+      }
+      .col-size {
+        width: 14%;
+        text-align: right;
+      }
+      .col-ratio {
+        width: 18%;
+        text-align: right;
+      }
+      .col-time {
+        width: 18%;
+        text-align: right;
+        padding-right: 0;
+      }
+      th.col-size,
+      th.col-ratio,
+      th.col-time {
+        text-align: right;
+      }
+      th.col-time {
+        padding-right: 0;
+      }
+      .ratio-wrap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        width: 100%;
+      }
+      .bar-track {
+        width: 56px;
+        height: 4px;
+        background: var(--line);
+        flex-shrink: 0;
+      }
+      .bar-fill {
+        height: 100%;
+        background: var(--fg);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .empty {
+        padding: 28px 0;
+        text-align: center;
+        color: var(--muted);
+      }
+      @media (max-width: 680px) {
+        .summary {
+          grid-template-columns: 1fr;
+        }
+        .cell + .cell {
+          padding-left: 0;
+          border-left: none;
+          border-top: 1px solid var(--line);
+        }
+        .bar-track {
+          display: none;
+        }
+        .col-name {
+          width: 38%;
+        }
+        .col-ver {
+          width: 18%;
+        }
+        .col-size {
+          width: 14%;
+        }
+        .col-ratio {
+          width: 12%;
+        }
+        .col-time {
+          width: 18%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1 class="mono">plugins.penguin.ooo</h1>
+        <button id="themeBtn" class="mono" type="button" aria-label="Toggle theme">theme</button>
+      </header>
+
+      <section class="summary" aria-label="Index summary">
+        <div class="cell">
+          <div class="k mono"><a href="/index/v1/index.json">/index/v1/index.json</a></div>
+          <div id="idx-size" class="v mono">—</div>
+          <div id="idx-bytes" class="sub mono">—</div>
+        </div>
+        <div class="cell">
+          <div class="k">Entries</div>
+          <div id="idx-entries" class="v mono">—</div>
+          <div id="idx-pkgs" class="sub mono">—</div>
+        </div>
+        <div class="cell">
+          <div class="k">Total Blob Size</div>
+          <div id="total-size" class="v mono">—</div>
+          <div id="total-scope" class="sub mono">—</div>
+        </div>
+      </section>
+
+      <div class="toolbar">
+        <div class="btn-group mono" role="group" aria-label="Version scope">
+          <button id="scope-latest" type="button" aria-pressed="true">latest</button>
+          <button id="scope-all" type="button" aria-pressed="false">all</button>
+        </div>
+        <div class="btn-group mono" role="group" aria-label="Sort order">
+          <button id="sort-size" type="button" aria-pressed="true">size ↓</button>
+          <button id="sort-time" type="button" aria-pressed="false">updated</button>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th class="col-name">Package</th>
+            <th class="col-ver">Version</th>
+            <th id="th-size" class="col-size sortable active">Size ↓</th>
+            <th class="col-ratio">Size Ratio</th>
+            <th id="th-time" class="col-time sortable">Updated</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </main>
+
+    <script id="registry-data" type="application/json">
+      __REGISTRY_DATA__
+    </script>
+    <script>
+      (() => {
+        const root = document.documentElement;
+        const themeBtn = document.getElementById("themeBtn");
+        const mq = window.matchMedia("(prefers-color-scheme: dark)");
+
+        function activeTheme() {
+          const saved = localStorage.getItem("theme");
+          if (saved === "light" || saved === "dark") return saved;
+          return mq.matches ? "dark" : "light";
+        }
+        function applyTheme(t, persist) {
+          root.setAttribute("data-theme", t);
+          themeBtn.textContent = t === "dark" ? "light" : "dark";
+          if (persist) localStorage.setItem("theme", t);
+        }
+        applyTheme(activeTheme(), false);
+        themeBtn.addEventListener("click", () =>
+          applyTheme(activeTheme() === "dark" ? "light" : "dark", true),
+        );
+
+        function fmtBytes(n) {
+          if (typeof n !== "number" || n < 0) return "—";
+          const units = ["B", "KiB", "MiB", "GiB"];
+          let v = n;
+          let i = 0;
+          while (v >= 1024 && i < units.length - 1) {
+            v /= 1024;
+            i++;
+          }
+          return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
+        }
+
+        function fmtTime(sec) {
+          if (!sec || sec <= 0) return "—";
+          const d = new Date(sec * 1000);
+          const pad = (x) => String(x).padStart(2, "0");
+          return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+        }
+
+        let data = { indexBytes: 0, entries: 0, rows: [] };
+        try {
+          const raw = document.getElementById("registry-data").textContent.trim();
+          if (raw) data = JSON.parse(raw);
+        } catch {}
+
+        const allRows = Array.isArray(data.rows) ? data.rows : [];
+        const latestRows = allRows.filter((r) => r.latest);
+
+        document.getElementById("idx-size").textContent = fmtBytes(data.indexBytes || 0);
+        document.getElementById("idx-bytes").textContent =
+          `${(data.indexBytes || 0).toLocaleString("en-US")} B`;
+        document.getElementById("idx-entries").textContent = String(data.entries || 0);
+        document.getElementById("idx-pkgs").textContent = `${latestRows.length} packages`;
+
+        let scope = "latest";
+        let sortKey = "size";
+        let sortDir = "desc";
+
+        const rowsEl = document.getElementById("rows");
+        const scopeLatestBtn = document.getElementById("scope-latest");
+        const scopeAllBtn = document.getElementById("scope-all");
+        const sortSizeBtn = document.getElementById("sort-size");
+        const sortTimeBtn = document.getElementById("sort-time");
+        const thSize = document.getElementById("th-size");
+        const thTime = document.getElementById("th-time");
+
+        function setSort(key) {
+          if (sortKey === key) {
+            sortDir = sortDir === "desc" ? "asc" : "desc";
+          } else {
+            sortKey = key;
+            sortDir = "desc";
+          }
+          render();
+        }
+
+        function setScope(next) {
+          scope = next;
+          render();
+        }
+
+        scopeLatestBtn.addEventListener("click", () => setScope("latest"));
+        scopeAllBtn.addEventListener("click", () => setScope("all"));
+        sortSizeBtn.addEventListener("click", () => setSort("size"));
+        sortTimeBtn.addEventListener("click", () => setSort("updatedAt"));
+        thSize.addEventListener("click", () => setSort("size"));
+        thTime.addEventListener("click", () => setSort("updatedAt"));
+
+        function render() {
+          const arrow = sortDir === "desc" ? "↓" : "↑";
+          scopeLatestBtn.setAttribute("aria-pressed", String(scope === "latest"));
+          scopeAllBtn.setAttribute("aria-pressed", String(scope === "all"));
+          sortSizeBtn.setAttribute("aria-pressed", String(sortKey === "size"));
+          sortTimeBtn.setAttribute("aria-pressed", String(sortKey === "updatedAt"));
+          sortSizeBtn.textContent = sortKey === "size" ? `size ${arrow}` : "size";
+          sortTimeBtn.textContent = sortKey === "updatedAt" ? `updated ${arrow}` : "updated";
+          thSize.classList.toggle("active", sortKey === "size");
+          thTime.classList.toggle("active", sortKey === "updatedAt");
+          thSize.textContent = sortKey === "size" ? `Size ${arrow}` : "Size";
+          thTime.textContent = sortKey === "updatedAt" ? `Updated ${arrow}` : "Updated";
+
+          const base = scope === "latest" ? latestRows : allRows;
+          const totalSize = base.reduce((acc, r) => acc + (r.size > 0 ? r.size : 0), 0);
+          const knownCount = base.filter((r) => r.size >= 0).length;
+          document.getElementById("total-size").textContent = fmtBytes(totalSize);
+          document.getElementById("total-scope").textContent =
+            `${knownCount} / ${base.length} cached`;
+
+          const sorted = base.slice().sort((a, b) => {
+            const av = sortKey === "size" ? a.size : a.updatedAt;
+            const bv = sortKey === "size" ? b.size : b.updatedAt;
+            if (av !== bv) return sortDir === "desc" ? bv - av : av - bv;
+            return a.name.localeCompare(b.name) || b.version.localeCompare(a.version);
+          });
+
+          rowsEl.textContent = "";
+          if (sorted.length === 0) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty mono";
+            td.textContent = "No entries.";
+            tr.appendChild(td);
+            rowsEl.appendChild(tr);
+            return;
+          }
+
+          const frag = document.createDocumentFragment();
+          for (const r of sorted) {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            tdName.className = "col-name mono";
+            if (r.key) {
+              const a = document.createElement("a");
+              a.href = `/blob/v1/sha512:${r.key}`;
+              a.textContent = r.name;
+              tdName.appendChild(a);
+            } else {
+              tdName.textContent = r.name;
+            }
+
+            const tdVer = document.createElement("td");
+            tdVer.className = "col-ver mono";
+            tdVer.textContent = r.version;
+
+            const tdSize = document.createElement("td");
+            tdSize.className = "col-size mono";
+            tdSize.textContent = fmtBytes(r.size);
+
+            const tdRatio = document.createElement("td");
+            tdRatio.className = "col-ratio mono";
+            if (r.size >= 0 && totalSize > 0) {
+              const pct = (r.size * 100) / totalSize;
+              const wrap = document.createElement("span");
+              wrap.className = "ratio-wrap";
+              const txt = document.createElement("span");
+              txt.textContent = `${pct.toFixed(2)}%`;
+              const track = document.createElement("span");
+              track.className = "bar-track";
+              const fill = document.createElement("span");
+              fill.className = "bar-fill";
+              fill.style.width = `${Math.min(100, pct).toFixed(2)}%`;
+              track.appendChild(fill);
+              wrap.append(txt, track);
+              tdRatio.appendChild(wrap);
+            } else {
+              tdRatio.textContent = "—";
+              tdRatio.classList.add("muted");
+            }
+
+            const tdTime = document.createElement("td");
+            tdTime.className = "col-time mono muted";
+            tdTime.textContent = fmtTime(r.updatedAt);
+
+            tr.append(tdName, tdVer, tdSize, tdRatio, tdTime);
+            frag.appendChild(tr);
+          }
+          rowsEl.appendChild(frag);
+        }
+
+        render();
+      })();
+    </script>
+  </body>
+</html>

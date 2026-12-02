@@ -20,3 +20,6 @@ scratch/
 
 # Copied from the repository root when the package is packed.
 plugin-index/LICENSE
+
+# Compiled Go server binaries
+bin/

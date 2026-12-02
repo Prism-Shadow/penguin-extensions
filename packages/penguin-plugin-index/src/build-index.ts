@@ -2,7 +2,7 @@
  * Builds the artifact this repository exists to publish: `dist/index.json`, the
  * document a PenguinHarness deployment fetches through its HTTP plugin registry.
  *
- * A flat array of entries, one per entry directory under `packages/` that is not yanked,
+ * A flat array of entries, one per entry directory under `index/` (or legacy `packages/`) that is not yanked,
  * each carrying its `integrity`. A name may appear more than once — several versions,
  * or several contents of one version — and the consumer picks by semver; the
  * integrity is what it checks a fetched package against before storing it. The shape
@@ -135,9 +135,14 @@ fs.mkdirSync(outDir, { recursive: true });
 if (fs.existsSync(cacheRoot)) {
   fs.cpSync(cacheRoot, path.join(outDir, "assets"), { recursive: true });
 }
-fs.writeFileSync(path.join(outDir, "index.json"), JSON.stringify(entries));
+const payload = JSON.stringify(entries);
+fs.writeFileSync(path.join(outDir, "index.json"), payload);
+fs.mkdirSync(path.join(outDir, "index", "v1"), { recursive: true });
+fs.writeFileSync(path.join(outDir, "index", "v1", "index.json"), payload);
 fs.writeFileSync(path.join(outDir, "index.html"), landingPage(entries.length));
-console.log(`Wrote ${entries.length} entries to ${path.join(outDir, "index.json")}.`);
+console.log(
+  `Wrote ${entries.length} entries to ${path.join(outDir, "index.json")} and ${path.join(outDir, "index", "v1", "index.json")}.`,
+);
 if (yanked > 0) console.log(`Omitted ${yanked} yanked entr${yanked === 1 ? "y" : "ies"}.`);
 
 /** A one-page site so the Pages deployment has a root that explains what index.json is. */
@@ -155,7 +160,8 @@ function landingPage(count: number): string {
   </head>
   <body>
     <h1>PenguinHarness plugin index</h1>
-    <p>This site serves one artifact: <a href="./index.json"><code>index.json</code></a>, currently listing ${count} entr${count === 1 ? "y" : "ies"}.</p>
+    <p>Static v1 registry endpoint (currently listing ${count} entr${count === 1 ? "y" : "ies"}):
+      <a href="./index/v1/index.json"><code>/index/v1/index.json</code></a>.</p>
     <p>It is generated from the entries in
       <a href="https://github.com/Prism-Shadow/penguin-harness-plugins">Prism-Shadow/penguin-harness-plugins</a>.
       To list a plugin, open a pull request there.</p>

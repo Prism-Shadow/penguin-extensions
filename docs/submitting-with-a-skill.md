@@ -20,7 +20,7 @@ repository whose protocol it teaches.
    each channel URL serves bytes that hash to the entry's `integrity`.
    Entry-side facts are CI's job — you fix what the checks report.
 2. **One entry** — npm channel: it runs `pnpm new-entry <name>@<version>` in a
-   checkout of this repository, which writes `packages/<bucket>/<name>/<version>/`
+   checkout of this repository, which writes `index/<bucket>/<name>/<version>/`
    with `package-lock.json` and a `manifest.toml`. Channels-only entry: it writes
    the `manifest.toml` from docs/manifest.md (no lock file).
 3. **Metadata you own** — it asks you for `categories` (1–3, from

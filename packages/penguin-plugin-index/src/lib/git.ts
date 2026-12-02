@@ -10,6 +10,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ENTRY_ROOTS,
+  INDEX_DIR,
   LOCK_FILE,
   MANIFEST_FILE,
   PACKAGE_DIR,
@@ -19,11 +21,6 @@ import {
   STORED_FILE,
 } from "@prismshadow/penguin-plugin-index";
 
-/**
- * Runs git and returns stdout. stderr is captured rather than inherited: several callers
- * ask questions whose answer is "no" (does this ref exist? did this file exist then?),
- * and git's complaint about it is not the contributor's problem.
- */
 function git(args: string[]): string {
   return execFileSync("git", args, {
     encoding: "utf8",
@@ -35,57 +32,78 @@ function git(args: string[]): string {
 /** The files an entry directory may hold in this repository. */
 const ENTRY_FILES = new Set([MANIFEST_FILE, LOCK_FILE]);
 
-/**
- * Every file under `packages/`, repo-relative and sorted — except what the repository
- * ignores in an entry (`package/`, `.stored`), so a store-shaped checkout lists the same.
- * The shared checker package (`packages/plugin-index/`) is not entry data and is skipped.
- */
-const SHARED_PACKAGE_DIR = "plugin-index";
-function pluginTreeFiles(root: string): string[] {
-  const dir = path.join(root, PACKAGES_DIR);
-  if (!fs.existsSync(dir)) return [];
-  const files: string[] = [];
-  const walk = (current: string, top: boolean): void => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name !== PACKAGE_DIR && !(top && entry.name === SHARED_PACKAGE_DIR))
-          walk(full, false);
-      } else if (entry.name !== STORED_FILE) {
-        files.push(path.relative(root, full).split(path.sep).join("/"));
-      }
+/** Workspace package directories under `packages/` that are tooling code, not plugin entries. */
+const WORKSPACE_PACKAGE_DIRS = new Set(["penguin-plugin-index", "plugin-index"]);
+
+/** Strips `index/` or legacy `packages/` (excluding workspace packages) from a repo-relative path. */
+export function stripEntryRoot(file: string): { rootDir: string; rel: string } | null {
+  for (const rootDir of ENTRY_ROOTS) {
+    if (!file.startsWith(`${rootDir}/`)) continue;
+    const rel = file.slice(rootDir.length + 1);
+    if (rootDir === PACKAGES_DIR) {
+      const top = rel.split("/")[0] ?? "";
+      if (WORKSPACE_PACKAGE_DIRS.has(top)) return null;
     }
-  };
-  walk(dir, true);
+    return { rootDir, rel };
+  }
+  return null;
+}
+
+/**
+ * Every entry-tree file under `index/` and legacy `packages/`, repo-relative and sorted —
+ * except what the repository ignores in an entry (`package/`, `.stored`) and workspace
+ * tooling packages under `packages/`.
+ */
+function pluginTreeFiles(root: string): string[] {
+  const files: string[] = [];
+  for (const rootDir of ENTRY_ROOTS) {
+    const dir = path.join(root, rootDir);
+    if (!fs.existsSync(dir)) continue;
+    const walk = (current: string, top: boolean): void => {
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === PACKAGE_DIR) continue;
+          if (top && rootDir === PACKAGES_DIR && WORKSPACE_PACKAGE_DIRS.has(entry.name)) continue;
+          walk(full, false);
+        } else if (entry.isFile() && entry.name !== STORED_FILE) {
+          files.push(path.relative(root, full).split(path.sep).join("/"));
+        }
+      }
+    };
+    walk(dir, true);
+  }
   return files.sort();
 }
 
-/** Every manifest in the working tree, repo-relative and sorted. */
+/** Every manifest file in the working tree (`index/` and legacy `packages/`), repo-relative and sorted. */
 export function listManifestFiles(root: string): string[] {
   return pluginTreeFiles(root).filter((file) => path.posix.basename(file) === MANIFEST_FILE);
 }
 
 /**
- * Files under `packages/` that are not an entry's manifest or lock: a stray file, or an
- * entry file at the wrong depth. The manifest check cannot see these, so they are listed
- * on their own.
+ * Files under `index/` (or legacy entry subtrees under `packages/`) that are not an entry's
+ * manifest or lock: a stray file, or an entry directory at the wrong depth.
  */
 export function strayFiles(root: string): string[] {
   return pluginTreeFiles(root).filter((file) => {
-    const entry = parseEntryPath(file.slice(PACKAGES_DIR.length + 1));
+    const stripped = stripEntryRoot(file);
+    if (stripped === null) return false;
+    const entry = parseEntryPath(stripped.rel);
     return entry === null || !ENTRY_FILES.has(entry.file);
   });
 }
 
-/** An entry's directory (`packages/…/<name>/<version>/[<key>]`, as filed) for a file in it, or null. */
+/** An entry's directory (`index/…/<name>/<version>/[<key>]` or legacy `packages/…`), or null. */
 export function entryDirOf(file: string): string | null {
-  if (!file.startsWith(`${PACKAGES_DIR}/`)) return null;
-  const entry = parseEntryPath(file.slice(PACKAGES_DIR.length + 1));
+  const stripped = stripEntryRoot(file);
+  if (stripped === null) return null;
+  const entry = parseEntryPath(stripped.rel);
   if (entry === null) return null;
   const scope = entry.name.startsWith("@") ? [entry.name.split("/")[0]!] : [];
   const bare = entry.name.split("/").pop()!;
   return [
-    PACKAGES_DIR,
+    stripped.rootDir,
     ...scope,
     ...entry.bucket,
     bare,
@@ -114,7 +132,7 @@ export type ChangeStatus = "added" | "modified" | "deleted" | "renamed";
 /** A change to one entry, named by its manifest's path. */
 export interface EntryChange {
   status: ChangeStatus;
-  /** The entry's manifest: `packages/…/<name>/<version>/[<key>]/manifest.toml`. */
+  /** The entry's manifest: `index/…/<name>/<version>/[<key>]/manifest.toml` (or legacy `packages/…`). */
   file: string;
   /** Only set for renames: where the manifest used to live. */
   from?: string;
@@ -132,16 +150,10 @@ export function hasRef(ref: string): boolean {
 
 /**
  * Entries changed between the merge base with `baseRef` and the working tree, one change
- * per entry: its manifest's own status when the manifest changed, else `modified` (only
- * its lock changed).
- *
- * Untracked files count as additions. CI only ever sees committed work, but a
- * contributor running `pnpm validate` before committing would otherwise be told their
- * brand-new entry changes nothing — the one moment the change-level rules are most
- * worth hearing.
+ * per entry across both `index/` and legacy `packages/`.
  */
 export function changedEntries(baseRef: string): EntryChange[] {
-  const mergeBase = git(["merge-base", "HEAD", baseRef]).trim();
+  const mergeBaseRef = git(["merge-base", "HEAD", baseRef]).trim();
   const byEntry = new Map<string, EntryChange>();
   const note = (status: ChangeStatus, file: string, from?: string) => {
     const dir = entryDirOf(file);
@@ -149,21 +161,20 @@ export function changedEntries(baseRef: string): EntryChange[] {
     const manifest = `${dir}/${MANIFEST_FILE}`;
     const own = path.posix.basename(file) === MANIFEST_FILE;
     const known = byEntry.get(manifest);
-    // The manifest's own status says what happened to the entry; a lock change alone is
-    // an edit of the entry.
     if (own) {
       byEntry.set(manifest, { status, file: manifest, ...(from !== undefined ? { from } : {}) });
     } else if (known === undefined) {
       byEntry.set(manifest, { status: "modified", file: manifest });
     }
   };
-  for (const file of git(["ls-files", "--others", "--exclude-standard", "--", `${PACKAGES_DIR}/`])
+  const roots = ENTRY_ROOTS.map((r) => `${r}/`);
+  for (const file of git(["ls-files", "--others", "--exclude-standard", "--", ...roots])
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "")) {
     note("added", file);
   }
-  const out = git(["diff", "--name-status", "-M", mergeBase, "--", `${PACKAGES_DIR}/`]);
+  const out = git(["diff", "--name-status", "-M", mergeBaseRef, "--", ...roots]);
   for (const line of out.split("\n")) {
     if (line.trim() === "") continue;
     const parts = line.split("\t");
@@ -189,10 +200,11 @@ export function readAtRef(ref: string, file: string): string | null {
   }
 }
 
-/** Manifests under a name's directory at a ref: the other entries of one name. */
+/** Manifests under a name's directory at a ref across `index/` and legacy `packages/`. */
 export function manifestsAtRef(ref: string, name: string): string[] {
+  const dirs = [INDEX_DIR, PACKAGES_DIR].map((r) => `${r}/${nameDir(name)}/`);
   try {
-    return git(["ls-tree", "-r", "--name-only", ref, "--", `${PACKAGES_DIR}/${nameDir(name)}/`])
+    return git(["ls-tree", "-r", "--name-only", ref, "--", ...dirs])
       .split("\n")
       .filter((file) => path.posix.basename(file) === MANIFEST_FILE);
   } catch {

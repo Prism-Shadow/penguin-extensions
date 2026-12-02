@@ -42,6 +42,8 @@ export {
 export {
   ManifestError,
   manifestPathFor,
+  ENTRY_ROOTS,
+  INDEX_DIR,
   PACKAGES_DIR,
   parseManifest,
   type Channel,

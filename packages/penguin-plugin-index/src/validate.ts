@@ -21,6 +21,7 @@ import {
   checkLock,
   LOCK_FILE,
   ManifestError,
+  INDEX_DIR,
   PACKAGES_DIR,
   parseEntryPath,
   parseManifest,
@@ -34,6 +35,7 @@ import {
   mergeBase,
   readAtRef,
   strayFiles,
+  stripEntryRoot,
 } from "./lib/git.js";
 import { INDEX_MAINTAINERS } from "./lib/vocabulary.js";
 
@@ -85,7 +87,7 @@ console.log(
 );
 for (const file of strayFiles(root)) {
   problems.push(
-    `${file}: not part of an entry. packages/ holds [<@scope>/]<bucket>/<name>/<version>/ directories with a manifest.toml — <version>/<key>/ once several contents share the version — and a package-lock.json when the entry has an npm channel — nothing else.`,
+    `${file}: not part of an entry. index/ (or legacy packages/) holds [<@scope>/]<bucket>/<name>/<version>/ directories with a manifest.toml — <version>/<key>/ once several contents share the version — and a package-lock.json when the entry has an npm channel — nothing else.`,
   );
 }
 
@@ -96,8 +98,17 @@ for (const file of strayFiles(root)) {
  */
 {
   const byNameVersion = new Map<string, { file: string; keyless: boolean }[]>();
+  const seenRelative = new Map<string, string>();
   for (const [file, manifest] of manifests) {
-    const entry = parseEntryPath(file.slice(PACKAGES_DIR.length + 1));
+    const stripped = stripEntryRoot(file);
+    if (stripped === null) continue;
+    const dup = seenRelative.get(stripped.rel);
+    if (dup !== undefined) {
+      problems.push(`${file}: duplicate entry already exists at ${dup}`);
+    } else {
+      seenRelative.set(stripped.rel, file);
+    }
+    const entry = parseEntryPath(stripped.rel);
     if (entry === null) continue;
     const id = `${manifest.name}@${manifest.version}`;
     const list = byNameVersion.get(id);
@@ -144,9 +155,15 @@ if (!hasRef(baseRef)) {
 
   for (const change of changes) {
     if (change.status === "renamed") {
+      // Pure root migration from legacy `packages/<entry>` to `index/<entry>` preserves the entry path.
+      const isRootMigration =
+        change.from !== undefined &&
+        change.from.startsWith(`${PACKAGES_DIR}/`) &&
+        change.file.startsWith(`${INDEX_DIR}/`) &&
+        change.from.slice(PACKAGES_DIR.length + 1) === change.file.slice(INDEX_DIR.length + 1);
       // An entry's path spells its content, so a schema change moves every entry at
       // once. A maintainer may carry that migration; a contributor may not.
-      if (!isMaintainer) {
+      if (!isMaintainer && !isRootMigration) {
         problems.push(
           `${change.from} → ${change.file}: an entry's path is permanent — it spells the name, the version and the content. Add the new entry beside it and yank the old one instead.`,
         );

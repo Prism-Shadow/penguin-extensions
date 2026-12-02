@@ -163,9 +163,13 @@ surprise = 1
     ).toBe(true);
   });
 
-  it("names the one place an entry's manifest may live", () => {
-    expect(manifestPathFor("@acme/widgets", "1.2.3")).toBe(FILE);
-    expect(manifestPathFor("solo", "0.1.0")).toBe("packages/so/lo/solo/0.1.0/manifest.toml");
+  it("names the canonical place an entry's manifest lives (and still accepts legacy packages/)", () => {
+    expect(manifestPathFor("@acme/widgets", "1.2.3")).toBe(
+      "index/@acme/wi/dg/widgets/1.2.3/manifest.toml",
+    );
+    expect(manifestPathFor("solo", "0.1.0")).toBe("index/so/lo/solo/0.1.0/manifest.toml");
+    expect(problemsOf(VALID, "index/@acme/wi/dg/widgets/1.2.3/manifest.toml")).toEqual([]);
+    expect(problemsOf(VALID, `index/@acme/wi/dg/widgets/1.2.3/${KEY}/manifest.toml`)).toEqual([]);
   });
 });
 
@@ -238,7 +242,7 @@ url = "https://github.com/acme/widgets/releases/download/v1.2.3/widgets-1.2.3.tg
 });
 
 describe("the reviewed Transport Ship release", () => {
-  const directory = "packages/@penguinharness/ha/rb/harbor-pulse/1.4.0";
+  const directory = "index/@penguinharness/ha/rb/harbor-pulse/1.4.0";
   const file = directory + "/manifest.toml";
   const source = readFileSync(new URL("../../" + file, import.meta.url), "utf8");
 

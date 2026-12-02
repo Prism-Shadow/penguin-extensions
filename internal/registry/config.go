@@ -1,0 +1,195 @@
+package registry
+
+import (
+	jsonv2 "encoding/json/v2"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Duration unmarshals human-readable Go duration strings (e.g. "10m", "24h") in config.json.
+type Duration time.Duration
+
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := jsonv2.Unmarshal(b, &s); err == nil {
+		if strings.TrimSpace(s) == "" || s == "0" {
+			*d = 0
+			return nil
+		}
+		v, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		*d = Duration(v)
+		return nil
+	}
+	var ns int64
+	if err := jsonv2.Unmarshal(b, &ns); err == nil {
+		*d = Duration(time.Duration(ns))
+		return nil
+	}
+	return fmt.Errorf("duration must be a string (e.g. \"10m\") or integer nanoseconds")
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return jsonv2.Marshal(time.Duration(d).String())
+}
+
+// Config is loaded from config.json via `--config`.
+type Config struct {
+	ListenAddr    string `json:"listenAddr"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
+	DataDir       string `json:"dataDir"`
+	BlobsDir      string `json:"blobsDir,omitempty"`
+	AssetsDir     string `json:"assetsDir,omitempty"`
+	StateDir      string `json:"stateDir,omitempty"`
+
+	// Index & hot-blob sync
+	IndexSourceURL     string   `json:"indexSourceUrl"`
+	IndexSyncInterval  Duration `json:"indexSyncInterval"`
+	IndexMaxAge        Duration `json:"indexMaxAge"`
+	HotVersionsPerPkg  int      `json:"hotVersionsPerPkg"`
+	HotMaxFileBytes    int64    `json:"hotMaxFileBytes"`
+	HotDiskBudgetBytes int64    `json:"hotDiskBudgetBytes"`
+	MinFreeDiskBytes   int64    `json:"minFreeDiskBytes"`
+	GCGracePeriod      Duration `json:"gcGracePeriod"`
+	SyncTimeout        Duration `json:"syncTimeout"`
+
+	// Static landing-page sync (extract latest .tar.gz into <landingRoot>/current)
+	LandingRoot         string   `json:"landingRoot,omitempty"`
+	LandingTarballURL   string   `json:"landingTarballUrl,omitempty"`
+	LandingSyncInterval Duration `json:"landingSyncInterval"`
+
+	// HTTP routing, outbound transport & adaptive bandwidth policy
+	TrustProxyHeaders        bool     `json:"trustProxyHeaders"`
+	AllowLoopbackUpstream    bool     `json:"allowLoopbackUpstream"`
+	MaxRedirects             int      `json:"maxRedirects"`
+	UpstreamHeaderTimeout    Duration `json:"upstreamHeaderTimeout"`
+	StreamStallTimeout       Duration `json:"streamStallTimeout"`
+	MaxIndexConcurrency      int      `json:"maxIndexConcurrency"`
+	MaxHotConcurrency        int      `json:"maxHotConcurrency"`
+	MaxHotPerIP              int      `json:"maxHotPerIP"`
+	MaxColdConcurrency       int      `json:"maxColdConcurrency"`
+	MaxColdPerIP             int      `json:"maxColdPerIP"`
+	HotHysteresis            Duration `json:"hotHysteresis"`
+	ContendedColdBytesPerSec int64    `json:"contendedColdBytesPerSec"`
+	ShutdownTimeout          Duration `json:"shutdownTimeout"`
+	UserAgent                string   `json:"userAgent"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		ListenAddr:               "127.0.0.1:8787",
+		DataDir:                  "/srv/penguin",
+		IndexSourceURL:           "https://github.com/Prism-Shadow/penguin-harness-plugins/releases/download/nightly/index.json",
+		IndexSyncInterval:        Duration(10 * time.Minute),
+		IndexMaxAge:              Duration(2 * time.Hour),
+		HotVersionsPerPkg:        2,
+		HotMaxFileBytes:          128 * 1024 * 1024,
+		HotDiskBudgetBytes:       12 * 1024 * 1024 * 1024,
+		MinFreeDiskBytes:         2 * 1024 * 1024 * 1024,
+		GCGracePeriod:            Duration(24 * time.Hour),
+		SyncTimeout:              Duration(15 * time.Minute),
+		LandingSyncInterval:      Duration(15 * time.Minute),
+		TrustProxyHeaders:        true,
+		MaxRedirects:             10,
+		UpstreamHeaderTimeout:    Duration(15 * time.Second),
+		StreamStallTimeout:       Duration(25 * time.Second),
+		MaxIndexConcurrency:      16,
+		MaxHotConcurrency:        64,
+		MaxHotPerIP:              8,
+		MaxColdConcurrency:       16,
+		MaxColdPerIP:             2,
+		HotHysteresis:            Duration(3 * time.Second),
+		ContendedColdBytesPerSec: 4 * 1024 * 1024, // 4 MiB/s while hot GET bytes actively move; unlimited when idle
+		ShutdownTimeout:          Duration(30 * time.Second),
+		UserAgent:                "penguin-registry/1.0 (+https://github.com/Prism-Shadow/penguin-harness-plugins)",
+	}
+}
+
+func LoadConfig(path string) (Config, error) {
+	cfg := DefaultConfig()
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return cfg, fmt.Errorf("read config %s: %w", path, err)
+		}
+		if err := jsonv2.Unmarshal(raw, &cfg, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return cfg, fmt.Errorf("parse config %s: %w", path, err)
+		}
+	}
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) Normalize() {
+	if c.DataDir == "" {
+		c.DataDir = "/srv/penguin"
+	}
+	c.PublicBaseURL = strings.TrimRight(strings.TrimSpace(c.PublicBaseURL), "/")
+	if c.BlobsDir == "" {
+		c.BlobsDir = filepath.Join(c.DataDir, "blob")
+	}
+	if c.AssetsDir == "" {
+		c.AssetsDir = filepath.Join(c.DataDir, "assets")
+	}
+	if c.StateDir == "" {
+		c.StateDir = filepath.Join(c.DataDir, "state")
+	}
+	if c.LandingRoot == "" {
+		c.LandingRoot = filepath.Join(c.DataDir, "landing")
+	}
+	if abs, err := filepath.Abs(c.LandingRoot); err == nil {
+		c.LandingRoot = abs
+	}
+}
+
+func (c Config) Validate() error {
+	if c.ListenAddr == "" {
+		return fmt.Errorf("listenAddr is required")
+	}
+	if c.PublicBaseURL != "" {
+		u, err := FetchableURL(c.PublicBaseURL, c.AllowLoopbackUpstream)
+		if err != nil {
+			return fmt.Errorf("invalid publicBaseUrl: %w", err)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("publicBaseUrl must not contain query or fragment")
+		}
+	}
+	if c.MaxIndexConcurrency < 1 || c.MaxHotConcurrency < 1 || c.MaxHotPerIP < 1 || c.MaxColdConcurrency < 1 || c.MaxColdPerIP < 1 {
+		return fmt.Errorf("concurrency limits must be >= 1")
+	}
+	if c.MaxHotPerIP > c.MaxHotConcurrency {
+		return fmt.Errorf("maxHotPerIP (%d) must be <= maxHotConcurrency (%d)", c.MaxHotPerIP, c.MaxHotConcurrency)
+	}
+	if c.MaxColdPerIP > c.MaxColdConcurrency {
+		return fmt.Errorf("maxColdPerIP (%d) must be <= maxColdConcurrency (%d)", c.MaxColdPerIP, c.MaxColdConcurrency)
+	}
+	if c.UpstreamHeaderTimeout.Std() <= 0 || c.StreamStallTimeout.Std() <= 0 {
+		return fmt.Errorf("upstreamHeaderTimeout and streamStallTimeout must be > 0")
+	}
+	if c.MaxRedirects < 0 || c.MaxRedirects > 10 {
+		return fmt.Errorf("maxRedirects must be in [0, 10]")
+	}
+	if c.HotVersionsPerPkg < 0 || c.HotMaxFileBytes < 0 || c.HotDiskBudgetBytes < 0 || c.MinFreeDiskBytes < 0 {
+		return fmt.Errorf("hot disk settings must be non-negative")
+	}
+	if c.ContendedColdBytesPerSec < 0 {
+		return fmt.Errorf("contendedColdBytesPerSec must be non-negative")
+	}
+	return nil
+}
+
+// StateDBPath returns the SQLite database path for all persistent runtime state.
+func (c Config) StateDBPath() string {
+	return filepath.Join(c.StateDir, "registry.db")
+}

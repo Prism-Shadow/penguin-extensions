@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "The plugin index for PenguinHarness: entries, checks, and the generated index.json.",
+  "description": "The plugin index for PenguinHarness: entries, checks, registry server, and generated static index artifacts.",
   "engines": {
     "node": ">=24"
   },
@@ -11,19 +11,17 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "validate": "tsx src/validate.ts",
-    "check-npm": "tsx src/check-npm.ts",
-    "new-entry": "tsx src/new-entry.ts",
-    "build": "tsx src/build-index.ts",
-    "check-harness": "tsx src/check-harness.ts",
+    "validate": "tsx packages/penguin-plugin-index/src/validate.ts",
+    "check-npm": "tsx packages/penguin-plugin-index/src/check-npm.ts",
+    "new-entry": "tsx packages/penguin-plugin-index/src/new-entry.ts",
+    "build": "tsx packages/penguin-plugin-index/src/build-index.ts",
+    "check-harness": "tsx packages/penguin-plugin-index/src/check-harness.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
   "dependencies": {
     "@prismshadow/penguin-plugin-index": "workspace:*",
-    "semver": "^7.6.3",
-    "smol-toml": "^1.3.1",
-    "yaml": "^2.9.1"
+    "penguin-plugin-index": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
