@@ -1,0 +1,18 @@
+name = "@penguinharness/agent-teams-board"
+version = "0.2.4"
+description = "Run four parallel repository reviews and a dependency-gated summary in PenguinHarness, with live activity and a task dependency board."
+authors = ["Prism-Shadow <https://github.com/Prism-Shadow>"]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness-apps"
+homepage = "https://github.com/Prism-Shadow/penguin-harness-apps/tree/e3418df/plugins/agent-teams-board"
+title = "Agent Teams Board"
+title_zh = "任务树与依赖看板"
+description_zh = "发起一次 Agent 队长 + 四路并行子代理的仓库评审：左栏实时查看子代理活动流，右栏查看任务依赖 DAG；各任务按执行结果落定状态，全部上游成功交付后汇总任务才自动启动。评审代理的工具权限在启动时经派发守卫落实，越权派发会被拒绝并记录在案；看板数据全部来自真实运行记录并持久化，关闭重开与底层记录完全一致，自动刷新不打断输入。"
+keywords = ["penguin-plugin", "workbench", "agent-teams", "task-board", "dag"]
+categories = ["software-development"]
+owners = ["yenanjing", "hiyouga"]
+integrity = "sha512-3iv06IQ7wF/kxejZhp5RPpkVUxOcM4MyCgqOSUzxk13w4RrfovKDKlF3w+mQHeLN6k4sm5+5bzGy26ZyNCkLcg=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/yenanjing/penguin-harness-apps/releases/download/v0.2.4-agent-teams-board/agent-teams-board-0.2.4.tgz"
