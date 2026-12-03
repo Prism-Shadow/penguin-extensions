@@ -24,6 +24,6 @@ For a new plugin, I confirm that I have:
 - [ ] chosen an [allowed license](../docs/licensing.md) and used the same identifier in
       `package.json`, in the manifest, and in my repository's license file
 - [ ] listed myself in `owners`
-- [ ] added the entry with `pnpm new-entry <name>@<version>` and filled in `categories` and `owners`
+- [ ] added the entry with `pnpm new-entry` (`<name>@<version>` or `<https://...tarball.tgz>`) and filled in `categories` and `owners`
 - [ ] tested the plugin in a real deployment through a Project's `[plugins]` table
 - [ ] read [CONTRIBUTING.md](../CONTRIBUTING.md)

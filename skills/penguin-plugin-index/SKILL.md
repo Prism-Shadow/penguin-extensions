@@ -19,9 +19,9 @@ when the two disagree, CONTRIBUTING.md wins.
    Entry-side facts (ESM, a loadable entry, a license) are CI's to check — you
    fix what CI reports.
 2. **Let the tooling write the entry.** In a checkout of this repository, run
-   `pnpm install && pnpm new-entry <name>@<version>` for an npm channel. For a
-   channels-only entry, write the `manifest.toml` yourself following
-   [docs/manifest.md](../../docs/manifest.md) (no `package-lock.json`). Never
+   `pnpm install && pnpm new-entry <name>@<version>` for an npm channel, or
+   `pnpm install && pnpm new-entry <https://...tarball.tgz>` (optional
+   `--kind <channel>`) for a URL-channel-only entry (no `package-lock.json`). Never
    edit `integrity`.
 3. **Fill in `categories`** (1–3, from
    [docs/categories.md](../../docs/categories.md)) **and `owners`** — the
