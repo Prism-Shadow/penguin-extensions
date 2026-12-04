@@ -1,0 +1,19 @@
+name = "meta-harness-rsi-toolkit"
+version = "0.3.0"
+title = "Meta-Harness RSI Toolkit"
+title_zh = "Meta-Harness 自进化工具包"
+description = "The Meta-Harness RSI Toolkit: end-to-end optimization of model harnesses (Lee et al., 2026, https://arxiv.org/abs/2603.28052) with Organizer/Optimizer/Target isolation, Level 2 State (harness + scripts + stateless Target hooks) & Source evolution, dual paper/deep-evo profiles, experience-store CLI, anti-leakage hook, and full Launch+AMSP Explorer workbench."
+description_zh = "Meta-Harness 端到端框架自进化工具包：三体隔离、Level 2 状态与源码演化、防泄漏 Hook 与可视化工作台。"
+authors = [ "fanggejiaba <https://github.com/fanggejiaba>" ]
+license = "Apache-2.0"
+repository = "https://github.com/fanggejiaba/meta-harness-rsi-toolkit"
+homepage = "https://github.com/fanggejiaba/meta-harness-rsi-toolkit#readme"
+keywords = [ "penguin-plugin", "penguinharness", "rsi", "skills", "hooks" ]
+categories = [ "rsi" ]
+owners = [ "fanggejiaba" ]
+integrity = "sha512-VSTf3fPt5Qrftv1vOShLdfXc4ejY/WhEdEy8H3CORzUcNjcnsDgllJs3IEC+8jLu0fGl4pRXweT1g7ktkNlTAg=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/fanggejiaba/meta-harness-rsi-toolkit/releases/download/v0.3.0/meta-harness-rsi-toolkit-0.3.0.tgz"
+
