@@ -1,0 +1,18 @@
+name = "infrarsi-rsi-toolkit"
+version = "0.1.0"
+description = "InfraRSI RSI Toolkit: speed up an existing training job by running the upstream InfraRSI engine at a pinned commit, answering its search requests with fresh subagents and reporting only changes verified against the original run."
+authors = ["Nhckdvrl <@Nhckdvrl>"]
+license = "Apache-2.0"
+repository = "https://github.com/Nhckdvrl/infrarsi-rsi-toolkit"
+homepage = "https://github.com/Nhckdvrl/infrarsi-rsi-toolkit#readme"
+title = "InfraRSI RSI Toolkit"
+title_zh = "InfraRSI 自进化工具包"
+description_zh = "InfraRSI RSI 工具包：按固定 commit 运行上游 InfraRSI 引擎，每个搜索请求交给新的子智能体回答，只报告与原训练任务对照验证通过的提速改动。"
+keywords = ["penguin-plugin", "penguinharness", "skills"]
+categories = ["rsi"]
+owners = ["Nhckdvrl"]
+integrity = "sha512-DDw9eMXxFoZIcZIhmRv30+gqdWSd4iqI60Aul4PhlZjohjDSShTtvCzbS62VazUdIceUKO9Sq1vO6LDy4hb/4w=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/Nhckdvrl/infrarsi-rsi-toolkit/releases/download/v0.1.0/infrarsi-rsi-toolkit-0.1.0.tgz"
