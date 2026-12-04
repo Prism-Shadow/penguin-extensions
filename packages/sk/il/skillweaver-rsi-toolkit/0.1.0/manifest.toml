@@ -1,0 +1,18 @@
+name = "skillweaver-rsi-toolkit"
+version = "0.1.0"
+description = "The SkillWeaver RSI Toolkit: SkillWeaver (Zheng et al., 2025, https://arxiv.org/abs/2504.07079), run the way the paper does — the agent explores a website on its own, proposes skills worth having, practises them, and hones the successful ones into reusable, tested API scripts kept in a skill library that later web tasks call. Self-contained: it creates the Target's skill library, runs the practice loop, evaluates its own cells and writes the Evaluation Center's scoreboard."
+authors = ["Nhckdvrl <@Nhckdvrl>"]
+license = "Apache-2.0"
+repository = "https://github.com/Nhckdvrl/skillweaver-rsi-toolkit"
+homepage = "https://github.com/Nhckdvrl/skillweaver-rsi-toolkit"
+title = "SkillWeaver RSI Toolkit"
+title_zh = "SkillWeaver 自进化工具包"
+description_zh = "SkillWeaver RSI 工具包：把网站技能打磨成经过测试的 API。"
+keywords = ["penguin-plugin", "penguinharness", "skills"]
+categories = ["rsi"]
+owners = ["Nhckdvrl"]
+integrity = "sha512-ZLq+vFRVu5tyCPJ3Pl3DdRkYg5hegQ6uf7qRsKMW9nQtotNLgfoTgwCSwX/YJWXTvcocoeGSsSjLZwP1GvFi0w=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/Nhckdvrl/skillweaver-rsi-toolkit/releases/download/v0.1.0/skillweaver-rsi-toolkit-0.1.0.tgz"
