@@ -4,14 +4,14 @@ description = "Screen recording and demo video studio with spring-physics auto-z
 authors = ["zhaozhao1220yy <@zhaozhao1220yy>"]
 license = "Apache-2.0"
 repository = "https://github.com/Prism-Shadow/penguin-harness-apps"
-homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/0dcf295a89dbd8fb73b51586911c4853764a3a1d/plugins/screen-studio"
+homepage = "https://github.com/zhaozhao1220yy/penguin-harness-apps/tree/3c3cce078721322a697f4cf2d78570793322eb46/plugins/screen-studio"
 title = "Screen Studio"
 title_zh = "Screen Studio 录屏工坊"
 description_zh = "支持弹簧物理自动缩放、macOS 原生全局鼠标与点击追踪、多轨时间轴剪辑、摄像头画中画与背景边框美化的录屏演示视频工坊，可导出 MP4 与 WebM 视频。"
 keywords = ["penguin-plugin", "penguinharness", "workbench", "screen-recording", "video-editor"]
 categories = ["utilities"]
 owners = ["zhaozhao1220yy"]
-integrity = "sha512-KB8azyJ2OpCXp7DR60ESCSqWhHNBlIDspqQEpkxi5mCuQSuIan7nhGiHsd6G5U9aMEI21SdTAvJcZJY1E3fkVg=="
+integrity = "sha512-IOLqisQkE2CIIvlTh9mZHaePfQbrVpeqYYwrKFgh4NsELMu3q7W4Q+4VOO8ztWJdkzdfW/y5whQIkLvPAdoA9g=="
 
 [[channels]]
 kind = "github"
