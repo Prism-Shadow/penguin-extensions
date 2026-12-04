@@ -1,0 +1,19 @@
+name = "@penguinharness/agent-state-gix"
+version = "0.1.0"
+description = "gitoxide for PenguinHarness Agent State history: full GitEngine / GitRepo in-process, in native code, no Git process."
+authors = [ "Prism-Shadow <https://github.com/Prism-Shadow>" ]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness"
+homepage = "https://github.com/Prism-Shadow/penguin-harness/tree/agent-state-gix/v0.1.0/plugins/agent-state-gix"
+title = "gitoxide for Agent State"
+title_zh = "Agent State 的 gitoxide 引擎"
+description_zh = "PenguinHarness 的 Agent State 历史由 gitoxide 进程内写入与读回 Workbench 版本：无 Git 进程、无打包 Git 分发。"
+keywords = [ "penguin-plugin", "penguinharness", "git", "gitoxide", "agent-state" ]
+categories = ["utilities"]
+owners = ["Myriad-Dreamin", "hiyouga"]
+integrity = "sha512-gBbmhPgjI8esRLDMF6MgMZkWhXxDWumfSnQgkZjTD7ciitIe1nXxw6+sV8SLimeUvVtS2MP11tEq6bhSjqjFLg=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/Prism-Shadow/penguin-harness/releases/download/plugins/2026-12/penguinharness-agent-state-gix-0.1.0.tgz"
+
