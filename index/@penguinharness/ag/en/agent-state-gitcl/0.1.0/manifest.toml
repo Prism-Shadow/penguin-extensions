@@ -1,0 +1,19 @@
+name = "@penguinharness/agent-state-gitcl"
+version = "0.1.0"
+description = "The Git command line for PenguinHarness Agent State history: the host's own git writes workbench versions and reads them back, faster than the built-in engine as workbenches grow."
+authors = [ "Prism-Shadow <https://github.com/Prism-Shadow>" ]
+license = "Apache-2.0"
+repository = "https://github.com/Prism-Shadow/penguin-harness"
+homepage = "https://github.com/Prism-Shadow/penguin-harness/tree/agent-state-gitcl/v0.1.0/plugins/agent-state-gitcl"
+title = "Git CLI for Agent State"
+title_zh = "Agent State Git 命令行"
+description_zh = "PenguinHarness 的 Agent State 历史由本机已装的 git 命令行（纯 plumbing）写入与读回 Workbench 版本，与 gitoxide 引擎完全字节级互换。"
+keywords = [ "penguin-plugin", "penguinharness", "git", "cli", "agent-state" ]
+categories = ["utilities"]
+owners = ["Myriad-Dreamin", "hiyouga"]
+integrity = "sha512-8v4+x0QlZcnMMv8jvzGWKHbqwET1U0aHhGOl16MFuJOFk13M0UOaatAY7Q1KwWDabGjh2eSUfAqhL/L3Fi0B6w=="
+
+[[channels]]
+kind = "github"
+url = "https://github.com/Prism-Shadow/penguin-harness/releases/download/plugins/2026-12/penguinharness-agent-state-gitcl-0.1.0.tgz"
+
